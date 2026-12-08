@@ -2,6 +2,7 @@ import os
 import asyncio
 import html
 import logging
+import math
 import random
 import re
 import time
@@ -10,6 +11,7 @@ import csv
 import sqlite3
 import statistics
 import threading
+import zlib
 from collections import deque
 from contextlib import contextmanager
 from io import BytesIO, StringIO
@@ -20,6 +22,7 @@ from email.utils import parsedate_to_datetime
 from urllib.parse import quote
 
 import aiohttp
+import httpx  # python-telegram-bot's HTTP client (installed with it)
 from telegram import (
     Update,
     BotCommand,
@@ -48,6 +51,7 @@ from telegram.ext import (
     TypeHandler,
     filters,
 )
+from telegram.request import HTTPXRequest
 
 # ==================== Config ====================
 
@@ -82,15 +86,81 @@ UPGRADE_CONTACT = os.environ.get("UPGRADE_CONTACT", "@xiaoc888").strip() or "@xi
 # keyboard so users can jump straight into the large-trade feed. Override
 # WHALE_BOT_URL to point at a different t.me handle if needed.
 WHALE_BOT_URL = os.environ.get("WHALE_BOT_URL", "https://t.me/predict_whale_bot").strip() or "https://t.me/predict_whale_bot"
-POLL_INTERVAL = 2
-# Maximum number of wallets polled concurrently within a single cycle. The old
-# loop processed wallets serially with a 1-second gap between each, so a chat
-# watching N wallets saw a cycle of roughly N + POLL_INTERVAL seconds. Polling
-# in parallel keeps end-to-end latency near POLL_INTERVAL regardless of N.
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, "") or default)
+    except ValueError:
+        return default
+
+
+# Fill polling cadence. Every watched address has its own poll loop and is
+# asked for new fills (/v1/orders/matches) once per interval; a fill is seen,
+# on average, half an interval after the API exposes it — so the interval is
+# the part of the alert delay the bot controls. It is
+#
+#     max(POLL_INTERVAL_MIN, addresses / POLL_BUDGET_RPS)
+#
+#   POLL_INTERVAL_MIN  fastest cadence — what a fleet small enough for the
+#                      request budget gets.
+#   POLL_BUDGET_RPS    /v1/orders/matches requests per second that polling
+#                      may spend across all wallets. The default is half of a
+#                      240 req/s API key: 120 wallets or fewer are polled
+#                      every second, 240 every 2 s, 480 every 4 s.
+#   POLL_INTERVAL      the cautious cadence (the classic fixed 2 s). After an
+#                      HTTP 429 from the API nothing is polled faster than
+#                      this for POLL_FAST_COOLDOWN_S. When the next 429
+#                      follows soon after speeding up again the hold doubles
+#                      (up to POLL_FAST_COOLDOWN_MAX_S), so a quota tighter
+#                      than expected is probed ever more rarely instead of
+#                      being hit every few minutes.
+# POLL_INTERVAL_MIN=2 (equal to POLL_INTERVAL) gives the old fixed cadence.
+POLL_INTERVAL = max(0.2, _env_float("POLL_INTERVAL", 2.0))
+POLL_INTERVAL_MIN = min(POLL_INTERVAL, max(0.2, _env_float("POLL_INTERVAL_MIN", 1.0)))
+POLL_BUDGET_RPS = max(1.0, _env_float("POLL_BUDGET_RPS", 120.0))
+POLL_FAST_COOLDOWN_S = max(0.0, _env_float("POLL_FAST_COOLDOWN_S", 600.0))
+POLL_FAST_COOLDOWN_MAX_S = max(POLL_FAST_COOLDOWN_S, 6 * 3600.0)
+# Scheduled /v1/positions refreshes (the POSITIONS_POLL_INTERVAL_S cadence —
+# never the refresh a new fill triggers) share this many requests per second
+# on top of the fills budget. They are bookkeeping: when more are due at once
+# than this covers (start-up, wallets leaving a 429 backoff together,
+# position cards on a big fleet) the surplus runs a poll or two later instead
+# of piling onto the fills traffic.
+POSITIONS_BUDGET_RPS = max(
+    1.0, _env_float("POSITIONS_BUDGET_RPS", POLL_BUDGET_RPS / 2)
+)
+# How often the poll supervisor re-reads the watch lists (a newly watched
+# address gets its first poll within this long).
+POLL_SUPERVISE_S = 1.0
+# A poll with no fill to announce stops waiting for a slow /v1/positions
+# refresh this long before the wallet's next poll is due (a quarter of the
+# interval if that is less), so that it is done by then.
+POLL_WRAP_UP_S = 0.2
+# Fills requests that may be in flight at the same moment. The cadence above
+# sets the request rate; this only keeps a slow API from being buried under
+# hundreds of open requests.
 try:
-    POLL_CONCURRENCY = max(1, int(os.environ.get("POLL_CONCURRENCY", "8") or 8))
+    POLL_CONCURRENCY = max(1, int(os.environ.get("POLL_CONCURRENCY", "64") or 64))
 except ValueError:
-    POLL_CONCURRENCY = 8
+    POLL_CONCURRENCY = 64
+# A fill card shows the wallet's total holding, which needs a /v1/positions
+# refresh taken after the fill (and, for a market never seen before, its
+# /v1/markets payload for the title and link). The alert waits for those at
+# most this long; past it the card goes out without the holdings line rather
+# than being held back by a slow endpoint. 0 = never wait.
+FILL_POSITIONS_WAIT_S = max(0.0, _env_float("FILL_POSITIONS_WAIT_S", 2.5))
+# Connections to Telegram. httpx drops an idle connection after 5 s, so an
+# alert sent more than a few seconds after the previous message had to open a
+# new one first: a TCP + TLS handshake, two or three round trips to Telegram,
+# in front of exactly the alerts that arrive out of the blue. Idle connections
+# are now kept for TELEGRAM_KEEPALIVE_EXPIRY_S, and a getMe ping every
+# TELEGRAM_KEEPWARM_S seconds keeps TELEGRAM_WARM_CONNECTIONS of them from
+# ever sitting idle that long (0 turns the ping off).
+TELEGRAM_KEEPWARM_S = max(0.0, _env_float("TELEGRAM_KEEPWARM_S", 20.0))
+TELEGRAM_WARM_CONNECTIONS = 2
+TELEGRAM_KEEPALIVE_EXPIRY_S = max(60.0, TELEGRAM_KEEPWARM_S * 2.5)
+TELEGRAM_POOL_SIZE = 256
 TX_EXPLORER_BASE = os.environ.get("TX_EXPLORER_BASE", "https://bscscan.com/tx/")
 # Fallback dust floor used when a wallet has no per-wallet `min_fill_usd` set.
 # Set MIN_FILL_USD=0 to disable by default (every fill shows, even $0.04 dust).
@@ -142,13 +212,14 @@ POSITION_CARDS = (
     in ("1", "true", "yes", "on")
 )
 # The fill feed (/v1/orders/matches) is what drives the buy/sell cards, so it
-# stays on the POLL_INTERVAL cadence. /v1/positions only feeds 已平仓
-# bookkeeping, price alerts and the (default-off) position-diff cards, and it
-# lags the chain anyway — so it is refreshed every POSITIONS_POLL_INTERVAL_S
-# seconds, plus immediately whenever a new fill shows up for the wallet,
-# instead of on every cycle. That removes roughly 40% of the bot's API
-# traffic without delaying fill alerts. With position cards enabled the
-# default drops back to 0 (every cycle) so the legacy cards stay responsive.
+# is fetched on every poll (see POLL_INTERVAL_MIN). /v1/positions only feeds
+# 已平仓 bookkeeping, price alerts and the (default-off) position-diff cards,
+# and it lags the chain anyway — so it is refreshed every
+# POSITIONS_POLL_INTERVAL_S seconds, plus immediately whenever a new fill
+# shows up for the wallet, instead of on every poll. That removes a large
+# share of the bot's API traffic without delaying fill alerts. With position
+# cards enabled the default drops back to 0 (every poll) so the legacy cards
+# stay responsive.
 try:
     POSITIONS_POLL_INTERVAL_S = max(
         0.0,
@@ -421,8 +492,9 @@ except ValueError:
     MARKET_CACHE_ALERT_TTL_S = min(MARKET_CACHE_TTL_S, 60.0)
 MARKET_CACHE_MAX = 4000
 # Market ids that currently have at least one price alert; rebuilt by the
-# poll loop once per cycle from alerts_cache so _market_cache_get can pick
-# the short TTL without scanning every alert on every lookup.
+# poll supervisor (about once a second) from alerts_cache so
+# _market_cache_get can pick the short TTL without scanning every alert on
+# every lookup.
 _alert_market_ids: set[str] = set()
 chat_lang: dict[int, str] = {}
 # Per-chat notification mode: "split" (default — one message per block) or
@@ -605,7 +677,7 @@ I18N = {
             "<pre>{table}</pre>\n"
             "Suggested min interval: <b>{recommend}</b>\n"
             "First 429 at: {first_429}\n"
-            "Current POLL_INTERVAL: {poll_interval}s\n"
+            "Current poll interval: {poll_interval}s\n"
             "Last Retry-After: {retry_after}\n"
             "<i>{note}</i>"
         ),
@@ -1143,7 +1215,7 @@ I18N = {
             "<pre>{table}</pre>\n"
             "建议最小间隔: <b>{recommend}</b>\n"
             "首次 429 间隔: {first_429}\n"
-            "当前 POLL_INTERVAL: {poll_interval}s\n"
+            "当前轮询间隔：{poll_interval}s\n"
             "最近 Retry-After: {retry_after}\n"
             "<i>{note}</i>"
         ),
@@ -2231,11 +2303,110 @@ class RateLimited:
     retry_after_s: float | None = None
 
 
+# The fast cadence's hold (see POLL_INTERVAL): ``until`` is the wall-clock
+# time polling may speed up again, ``length`` the current hold in seconds.
+_fast_hold: dict = {"until": 0.0, "length": POLL_FAST_COOLDOWN_S}
+
+
+def _note_429(now: float) -> None:
+    """An HTTP 429 from the API puts the fast cadence on hold."""
+    hold = _fast_hold
+    if now >= hold["until"]:
+        # Polling was at full speed when this one came in. Shortly after the
+        # previous hold ended, the speed-up itself is the likely cause: stay
+        # slow twice as long this time. Otherwise start over.
+        if hold["until"] and (now - hold["until"]) < hold["length"]:
+            hold["length"] = min(hold["length"] * 2, POLL_FAST_COOLDOWN_MAX_S)
+        else:
+            hold["length"] = POLL_FAST_COOLDOWN_S
+    hold["until"] = now + hold["length"]
+
+
 def _record_api(endpoint: str, label: str) -> None:
     """Append a (timestamp, label) entry to the rolling api_stats deque."""
+    now = time.time()
+    if label == "429":
+        _note_429(now)
     bucket = api_stats.get(endpoint)
     if bucket is not None:
-        bucket.append((time.time(), label))
+        bucket.append((now, label))
+
+
+def poll_fast_hold_s(now: float | None = None) -> float:
+    """Seconds the fast cadence stays on hold after a 429 (0 = not held)."""
+    now = time.time() if now is None else now
+    return max(0.0, _fast_hold["until"] - now)
+
+
+def poll_interval_for(addresses: int, now: float | None = None) -> float:
+    """Seconds between two fill polls of the same address for a fleet of
+    ``addresses`` unique wallets (see POLL_INTERVAL_MIN / POLL_BUDGET_RPS)."""
+    floor = POLL_INTERVAL if poll_fast_hold_s(now) > 0 else POLL_INTERVAL_MIN
+    return max(floor, addresses / POLL_BUDGET_RPS)
+
+
+# Token bucket behind POSITIONS_BUDGET_RPS: [tokens, monotonic time of the
+# last refill].
+_positions_bucket: list[float] = [0.0, float("-inf")]
+
+
+def _positions_slot() -> bool:
+    """Take the token for one scheduled /v1/positions refresh, if there is
+    one. A refresh that gets none stays due and asks again on the wallet's
+    next poll."""
+    now = time.monotonic()
+    rate = POSITIONS_BUDGET_RPS
+    bucket = _positions_bucket
+    tokens = min(max(8.0, rate / 4), bucket[0] + (now - bucket[1]) * rate)
+    bucket[1] = now
+    if tokens < 1.0:
+        bucket[0] = tokens
+        return False
+    bucket[0] = tokens - 1.0
+    return True
+
+
+# What the poll loop is doing right now (shown by /settings and /apistatus):
+# the effective per-address interval and how many unique addresses it polls.
+poll_state: dict = {"interval": POLL_INTERVAL_MIN, "addresses": 0}
+
+
+class PollClock:
+    """The fleet's poll clock. It turns once per poll interval, and every
+    address polls each time the clock passes that address's own place on it
+    (a fixed fraction of a turn) — so the requests of the fleet form one
+    evenly spread stream instead of arriving in bursts.
+
+    A new interval changes how fast the clock turns from now on, not where
+    it stands: no address skips or repeats a poll, none of them move
+    relative to each other, and the stream goes straight from one evenly
+    spread rate to the other.
+    """
+
+    def __init__(self, interval: float) -> None:
+        self.interval = interval
+        self._turns = 0.0            # turns completed at ``_since``
+        self._since = time.monotonic()
+        # Set (and replaced) when the cadence changes, to wake the address
+        # loops that are waiting for their turn: its time has moved.
+        self.changed = asyncio.Event()
+
+    def turns(self, mono: float) -> float:
+        """Turns completed at monotonic time ``mono``."""
+        return self._turns + (mono - self._since) / self.interval
+
+    def when(self, turns: float) -> float:
+        """Monotonic time at which the clock gets to ``turns``."""
+        return self._since + (turns - self._turns) * self.interval
+
+    def set_interval(self, interval: float) -> None:
+        if interval == self.interval:
+            return
+        mono = time.monotonic()
+        self._turns, self._since = self.turns(mono), mono
+        self.interval = interval
+        changed, self.changed = self.changed, asyncio.Event()
+        changed.set()
 
 
 # Snapshot of the most recent rate-limit headers predict.fun returned. The
@@ -2326,9 +2497,9 @@ def _note_rate_limit_headers(headers) -> None:
 
 
 def _rate_limit_pause_s(now: float | None = None) -> float:
-    """Seconds the poll loop should wait before its next cycle so the API's
-    remaining quota isn't burned to zero. 0 when the budget is healthy, the
-    headers are unknown, or the last reading is stale."""
+    """Seconds a wallet's poll loop should wait before its next poll so the
+    API's remaining quota isn't burned to zero. 0 when the budget is healthy,
+    the headers are unknown, or the last reading is stale."""
     if RL_MIN_REMAINING_PCT <= 0:
         return 0.0
     st = rate_limit_state
@@ -2660,7 +2831,11 @@ def _market_lookup(
 
 
 async def _fetch_markets(
-    session: aiohttp.ClientSession, market_ids, *, stale_ok: bool = False
+    session: aiohttp.ClientSession,
+    market_ids,
+    *,
+    stale_ok: bool = False,
+    timeout: float | None = None,
 ) -> dict:
     """Resolve a batch of markets, keyed by the ids exactly as passed in.
 
@@ -2670,8 +2845,12 @@ async def _fetch_markets(
     ``stale_ok=True`` is the poll loop's mode: an expired entry is returned
     as it is while its refresh runs in the background, so a slow or failing
     markets endpoint cannot hold up a fill alert (the refreshed payload is
-    picked up on the next cycle). Commands leave it off and wait for fresh
+    picked up on the next poll). Commands leave it off and wait for fresh
     data.
+
+    ``timeout`` bounds the wait for the misses; a market that has not
+    answered by then resolves to its stale copy (or ``{}``) while its fetch
+    carries on and fills the cache for the next caller.
     """
     now = time.time()
     out: dict = {}
@@ -2684,13 +2863,15 @@ async def _fetch_markets(
         if not isinstance(found, dict):
             waiting.append(mid)
     if waiting:
-        # shield(): the fetches are shared, so a cancelled caller must not
-        # take them down for everyone else waiting on the same market.
-        results = await asyncio.gather(
-            *(asyncio.shield(out[mid]) for mid in waiting),
-            return_exceptions=True,
-        )
-        for mid, payload in zip(waiting, results):
+        # asyncio.wait() never cancels what it waits on: the fetches are
+        # shared, so neither a cancelled caller nor an expired timeout takes
+        # them down for everyone else waiting on the same market.
+        await asyncio.wait({out[mid] for mid in waiting}, timeout=timeout)
+        for mid in waiting:
+            task = out[mid]
+            payload = None
+            if task.done() and not task.cancelled() and task.exception() is None:
+                payload = task.result()
             if not isinstance(payload, dict):
                 payload = _market_cache_get(mid, allow_stale=True) or {}
             out[mid] = payload
@@ -4655,7 +4836,7 @@ def _watch_result_message(
             "watching_ok",
             addr=fmt_addr(res["last_addr"]),
             count=res["last_count"],
-            interval=POLL_INTERVAL,
+            interval=f"{poll_state['interval']:g}",
         )
     elif failed:
         # Couldn't establish the snapshots — say so honestly (and how hard
@@ -4781,9 +4962,19 @@ async def cmd_watch(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    status = await update.message.reply_text(t(chat_id, "loading_positions"))
+    # The "loading…" placeholder is sent while the snapshots are already
+    # being fetched (the fetch used to wait for the placeholder's round trip
+    # to Telegram first).
+    placeholder = _spawn_reply(
+        update.message.reply_text(t(chat_id, "loading_positions"))
+    )
 
     async def _set_status(text: str) -> None:
+        try:
+            status = await placeholder
+        except TelegramError:
+            # No placeholder to update; the final reply reports the outcome.
+            return
         try:
             await status.edit_text(text)
         except BadRequest:
@@ -4793,21 +4984,7 @@ async def cmd_watch(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     res = await _watch_add_pairs(chat_id, pairs, _set_status)
     final_text, markup = _watch_result_message(chat_id, ctx, pairs, res)
-
-    try:
-        await status.edit_text(
-            final_text,
-            parse_mode="HTML",
-            disable_web_page_preview=True,
-            reply_markup=markup,
-        )
-    except BadRequest:
-        await update.message.reply_text(
-            final_text,
-            parse_mode="HTML",
-            disable_web_page_preview=True,
-            reply_markup=markup,
-        )
+    await _finish_reply(update, placeholder, final_text, markup)
 
 
 async def cmd_unwatch(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -5025,6 +5202,56 @@ async def cmd_list(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(text, parse_mode="HTML", reply_markup=markup)
 
 
+def _spawn_reply(coro) -> asyncio.Task:
+    """Start a Telegram call that the handler awaits later, so it runs next
+    to the handler's own work instead of in front of it."""
+    task = asyncio.ensure_future(coro)
+    # Whatever happens to the handler, the task's outcome counts as seen (no
+    # "exception was never retrieved" noise for a reply nobody waited for).
+    task.add_done_callback(lambda f: f.cancelled() or f.exception())
+    return task
+
+
+async def _finish_reply(
+    update: Update, placeholder: asyncio.Task, text: str, markup
+) -> None:
+    """Replace the "loading…" placeholder with the final text. When the
+    placeholder never made it, or can no longer be edited, the text goes out
+    as a message of its own."""
+    try:
+        status = await placeholder
+    except TelegramError:
+        status = None
+    if status is not None:
+        try:
+            await status.edit_text(
+                text,
+                parse_mode="HTML",
+                reply_markup=markup,
+                disable_web_page_preview=True,
+            )
+            return
+        except BadRequest:
+            pass
+    await update.message.reply_text(
+        text, parse_mode="HTML", reply_markup=markup, disable_web_page_preview=True
+    )
+
+
+async def _reply_when_ready(update: Update, chat_id: int, render) -> None:
+    """Answer a command with the "loading…" placeholder, then replace it
+    with the (text, markup) the ``render`` coroutine produces.
+
+    The two run side by side: the API fetch no longer waits for the
+    placeholder's round trip to Telegram.
+    """
+    placeholder = _spawn_reply(
+        update.message.reply_text(t(chat_id, "loading_positions"))
+    )
+    text, markup = await render
+    await _finish_reply(update, placeholder, text, markup)
+
+
 async def cmd_pos(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
     if not ctx.args:
@@ -5036,19 +5263,7 @@ async def cmd_pos(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(t(chat_id, "invalid_address"))
         return
 
-    status = await update.message.reply_text(t(chat_id, "loading_positions"))
-    text, markup = await _render_positions(chat_id, addr)
-    try:
-        await status.edit_text(
-            text,
-            parse_mode="HTML",
-            reply_markup=markup,
-            disable_web_page_preview=True,
-        )
-    except BadRequest:
-        await update.message.reply_text(
-            text, parse_mode="HTML", reply_markup=markup, disable_web_page_preview=True
-        )
+    await _reply_when_ready(update, chat_id, _render_positions(chat_id, addr))
 
 
 async def cmd_orders(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -5062,22 +5277,7 @@ async def cmd_orders(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(t(chat_id, "invalid_address"))
         return
 
-    status = await update.message.reply_text(t(chat_id, "loading_positions"))
-    text, markup = await _render_orders(chat_id, addr, page=0)
-    try:
-        await status.edit_text(
-            text,
-            parse_mode="HTML",
-            disable_web_page_preview=True,
-            reply_markup=markup,
-        )
-    except BadRequest:
-        await update.message.reply_text(
-            text,
-            parse_mode="HTML",
-            disable_web_page_preview=True,
-            reply_markup=markup,
-        )
+    await _reply_when_ready(update, chat_id, _render_orders(chat_id, addr, page=0))
 
 
 async def cmd_stop(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -5157,7 +5357,7 @@ def _settings_body(chat_id: int) -> str:
             t(chat_id, "settings_title"),
             "",
             t(chat_id, "settings_lang", lang=lang_label),
-            t(chat_id, "settings_interval", interval=POLL_INTERVAL),
+            t(chat_id, "settings_interval", interval=f"{poll_state['interval']:g}"),
             t(chat_id, "settings_watches", count=len(wallets), muted=muted_count),
             t(chat_id, "settings_notify", mode=mode_label),
         ]
@@ -5487,9 +5687,17 @@ async def cmd_apistatus(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     throttled.sort()
 
     lines.append("")
+    interval = poll_state["interval"]
+    hold_s = poll_fast_hold_s(now)
+    hold_txt = (
+        f", no faster than {POLL_INTERVAL:g}s for {int(hold_s)}s after a 429"
+        if hold_s > 0
+        else ""
+    )
     lines.append(
-        f"Cadence: fills every {POLL_INTERVAL}s · positions every "
-        f"{POSITIONS_POLL_INTERVAL_S or POLL_INTERVAL:g}s (+ on new fill) · "
+        f"Cadence: fills every {interval:g}s ({poll_state['addresses']} wallets, "
+        f"budget {POLL_BUDGET_RPS:g} req/s{hold_txt}) · positions every "
+        f"{POSITIONS_POLL_INTERVAL_S or interval:g}s (+ on new fill) · "
         f"market cache {MARKET_CACHE_TTL_S:g}s / {MARKET_CACHE_ALERT_TTL_S:g}s with alert"
     )
     st = rate_limit_state
@@ -5508,7 +5716,10 @@ async def cmd_apistatus(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     else:
         lines.append("API quota: no rate-limit headers seen yet")
     watched_addrs = len(_addr_positions)
-    lines.append(f"Positions cache: {watched_addrs} wallets · markets cached: {len(market_cache)}")
+    lines.append(
+        f"Positions cache: {watched_addrs} wallets "
+        f"({len(_positions_inflight)} refreshing) · markets cached: {len(market_cache)}"
+    )
     held = sum(1 for until, _fails in _market_retry.values() if until > now)
     if held or _market_inflight:
         lines.append(
@@ -5700,7 +5911,7 @@ async def cmd_speedtest(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         table=table,
         recommend=recommend,
         first_429=first_429_text,
-        poll_interval=POLL_INTERVAL,
+        poll_interval=f"{poll_state['interval']:g}",
         retry_after=retry_after_text,
         note=t(chat_id, "speedtest_note_ip"),
     )
@@ -6461,18 +6672,11 @@ async def cmd_portfolio(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not addr:
         await update.message.reply_text(t(chat_id, "invalid_address"))
         return
-    status = await update.message.reply_text(t(chat_id, "loading_positions"))
-    text, markup = await _render_positions(
-        chat_id, addr, sort_key="value", portfolio=True
+    await _reply_when_ready(
+        update,
+        chat_id,
+        _render_positions(chat_id, addr, sort_key="value", portfolio=True),
     )
-    try:
-        await status.edit_text(
-            text, parse_mode="HTML", reply_markup=markup, disable_web_page_preview=True
-        )
-    except BadRequest:
-        await update.message.reply_text(
-            text, parse_mode="HTML", reply_markup=markup, disable_web_page_preview=True
-        )
 
 
 # ---- /help browser ----------------------------------------------------
@@ -6952,16 +7156,38 @@ async def _show_positions_via_callback(
     )
 
 
-async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    # Acknowledge the tap so the client stops the loading spinner. A callback
-    # that's already expired ("query is too old") or a transient network blip
-    # makes answer() raise; swallow it so the real work below still runs
-    # instead of the button looking completely dead.
+async def _ack_callback(query) -> None:
+    """Acknowledge a button tap so the client stops its loading spinner. A
+    callback that's already expired ("query is too old") or a transient
+    network blip makes answer() raise; swallowed, so the button's real work
+    is unaffected."""
     try:
         await query.answer()
     except Exception:
         pass
+
+
+async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    data = query.data or ""
+    # The acknowledgement travels while the button's work is already under
+    # way — it used to be a full round trip to Telegram in front of every
+    # tap. Two buttons answer with a toast of their own; a query can be
+    # answered only once, so those are left to their branch (their toasts
+    # were being swallowed by the blanket acknowledgement).
+    own_answer = update.effective_chat is not None and (
+        data == "listcopy" or data.split(":")[:2] == ["bulk", "del"]
+    )
+    ack = None if own_answer else asyncio.ensure_future(_ack_callback(query))
+    try:
+        await _handle_callback(update, ctx)
+    finally:
+        if ack is not None:
+            await ack
+
+
+async def _handle_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
     # effective_chat stays valid even when query.message is inaccessible/None
     # (deleted or very old message), where query.message.chat_id would raise.
     chat = update.effective_chat
@@ -8391,17 +8617,30 @@ async def digest_loop(app: Application):
         await asyncio.sleep(DIGEST_SWEEP_INTERVAL_S)
 
 
-# Per-address poll state shared across cycles (keyed by lowercased address):
+# Per-address poll state shared across polls (keyed by lowercased address):
 #   _addr_positions   -> (fetched_at, positions, positions_by_key, market_ids)
 #                        from the last successful /v1/positions fetch, reused
-#                        on cycles where the positions refresh isn't due.
-#                        fetched_at doubles as the payload's identity (see
+#                        on polls where the positions refresh isn't due.
+#                        fetched_at (when the request was sent) doubles as
+#                        the payload's identity (see
 #                        WatchedWallet.positions_seen).
-#   _addr_match_keys  -> match keys seen on the previous cycle, so a new fill
+#   _addr_match_keys  -> match keys seen on the previous poll, so a new fill
 #                        can trigger an immediate positions refresh.
-# Both are pruned every cycle to the set of currently watched addresses.
+#   _positions_inflight -> (started_at, task) of the address's /v1/positions
+#                        refresh while one is running — never more than one
+#                        per address. Its result is picked up by that
+#                        address's poll (the one that started it, or a later
+#                        one when it was slow).
+#   _positions_stale  -> when the address's latest fill was first seen, for
+#                        as long as no positions payload requested since then
+#                        has arrived: until one does, the cached holdings may
+#                        predate the fill (they are not quoted on fill cards,
+#                        and a refresh is owed).
+# All four are pruned by the poll supervisor to the addresses still watched.
 _addr_positions: dict[str, tuple[float, list[dict], dict[str, dict], frozenset]] = {}
 _addr_match_keys: dict[str, set[str]] = {}
+_positions_inflight: dict[str, tuple[float, asyncio.Task]] = {}
+_positions_stale: dict[str, float] = {}
 
 # Fill cards per 订单成交 message. A bigger burst goes out as several messages
 # (it used to be cut off after the first five, silently).
@@ -8461,37 +8700,73 @@ def _prune_resolved_markets(w: WatchedWallet, markets: dict, now: float) -> None
 
 
 async def poll_loop(app: Application):
+    """Watch every address for fills.
+
+    Each unique address runs its own small loop (_address_loop), so a
+    wallet's alert latency depends on that wallet's requests only. The
+    previous design polled the whole fleet as one cycle and
+    waited for the slowest wallet — one hung request (timeouts are 12–15 s)
+    or one whale paging through its positions delayed every other wallet's
+    next poll, and with dozens of wallets some request is always the slow
+    one. This coroutine is the supervisor: it keeps the address → watchers
+    index and the cadence current and starts a loop for each new address.
+    """
     await asyncio.sleep(3)
     logger.info(
-        "Poll loop started (fills every %ss, positions every %ss + on new fill, "
-        "market cache %ss/%ss alert)",
-        POLL_INTERVAL,
-        POSITIONS_POLL_INTERVAL_S or POLL_INTERVAL,
+        "Poll loop started (fills every %gs per wallet, slower only when the "
+        "fleet needs more than %g req/s; positions every %gs + on new fill; "
+        "market cache %ss/%ss alert; up to %d fills requests in flight)",
+        POLL_INTERVAL_MIN,
+        POLL_BUDGET_RPS,
+        POSITIONS_POLL_INTERVAL_S or POLL_INTERVAL_MIN,
         int(MARKET_CACHE_TTL_S),
         int(MARKET_CACHE_ALERT_TTL_S),
+        POLL_CONCURRENCY,
     )
     sem = asyncio.Semaphore(POLL_CONCURRENCY)
+    # address (lowercased) -> [(chat_id, wallet)], rebuilt by the supervisor.
+    groups: dict[str, list[tuple[int, WatchedWallet]]] = {}
+    loops: dict[str, asyncio.Task] = {}
+    clock = PollClock(poll_state["interval"])
+    rl_pause_logged_until = [0.0]
 
-    async with aiohttp.ClientSession() as session:
+    connector = aiohttp.TCPConnector(
+        limit=max(100, POLL_CONCURRENCY * 2 + 16),
+        # Connections are reused poll after poll; resolving the API host
+        # again is only needed when a new one has to be opened.
+        ttl_dns_cache=300,
+        keepalive_timeout=30,
+    )
+    async with aiohttp.ClientSession(connector=connector) as session:
 
-        async def _process_watcher(
+        def _process_watcher(
             chat_id: int,
             w: WatchedWallet,
             *,
             rl_hit: bool,
             rl_retry_after: float,
+            fetch_failed: bool,
+            clean: bool,
             positions_ok: bool,
             matches_ok: bool,
             positions: list[dict],
             positions_stamp: float,
             positions_by_key: dict,
+            card_positions: dict,
             matches: list[dict],
             match_keys: list[str],
             markets: dict,
             settled: dict,
-        ):
+        ) -> bool:
             """Diff + notify one (chat, wallet) pair from the shared
-            per-address fetch (see _poll_address)."""
+            per-address fetch (see _poll_address). Returns False when there
+            was no data at all to work with.
+
+            ``positions_by_key`` is the latest positions payload (possibly
+            one fetched a few polls ago); ``card_positions`` is what fill
+            cards may quote holdings from — empty when that payload was
+            requested before the fill was seen and so may not include it.
+            """
             # 429 handling: apply exponential backoff (preferring the
             # server's Retry-After hint) and emit a one-shot Telegram alert
             # once we've been throttled twice in a row.
@@ -8512,12 +8787,11 @@ async def poll_loop(app: Application):
                         f"backing off {int(backoff)}s"
                     )
 
-            # B1 fix: count as failure if EITHER call failed.
-            # Reset only when BOTH succeed.
-            any_failed = not positions_ok or not matches_ok
-            all_failed = not positions_ok and not matches_ok
-
-            if any_failed:
+            # B1 fix: count as failure if EITHER call failed
+            # (``fetch_failed``). Reset only after a poll in which
+            # everything that was asked for came back (``clean`` — a
+            # positions refresh still in flight is neither).
+            if fetch_failed:
                 w.fetch_errors += 1
                 # Fetch-error alerts are intentionally silent, like the
                 # rate-limit ones: with many wallets an API outage flooded
@@ -8528,12 +8802,12 @@ async def poll_loop(app: Application):
                         f"Failed to reach Predict.fun API {w.fetch_errors}x "
                         f"for {w.address}; retrying silently"
                     )
-                if all_failed:
-                    # No data at all — can't meaningfully diff.
-                    return
+            if not positions_ok and not matches_ok:
+                # No data at all — can't meaningfully diff.
+                return False
 
             # Both succeeded → recover state (silently).
-            if not any_failed:
+            if clean:
                 w.fetch_errors = 0
                 w.error_notified = False
 
@@ -8849,7 +9123,7 @@ async def poll_loop(app: Application):
             if new_fills or dust_to_emit:
                 merged_fills = consolidate_fills(new_fills, address=w.address) if new_fills else []
                 cards = [
-                    fmt_match(m, chat_id, positions_by_key, address=w.address)
+                    fmt_match(m, chat_id, card_positions, address=w.address)
                     for m in merged_fills
                 ]
                 # Every fill is announced: FILLS_PER_MESSAGE cards per
@@ -8941,19 +9215,26 @@ async def poll_loop(app: Application):
 
             if matches_ok and _remember_match_keys(w.order_match_snapshot, match_keys):
                 w.unsaved = max(w.unsaved, POLL_SAVE_ACTIVITY)
-            # Nothing above this line awaits: one watcher's diff, its queued
-            # messages and its in-memory state change as a unit.
-            #
-            # Persist only when something stored actually changed, plus a
-            # periodic checkpoint so last_check survives restarts — and then
-            # only the columns that changed (see POLL_SAVE_*).
-            #
-            # The row is what marks a fill / resolution as announced across
-            # restarts, so it is written only once the chat's outbox has
-            # drained (normally by the next cycle): if the process dies in
-            # between, the alert is repeated after the restart instead of
-            # lost. A wallet that was removed meanwhile (or removed and
-            # re-added, i.e. a different object) is never written.
+            # Nothing in this function awaits: one watcher's diff, its queued
+            # messages and its in-memory state change as a unit, and every
+            # watcher of an address is told before anything is written back
+            # (see _persist_watcher).
+            return True
+
+        async def _persist_watcher(chat_id: int, w: WatchedWallet) -> None:
+            """Write back what _process_watcher changed.
+
+            Persist only when something stored actually changed, plus a
+            periodic checkpoint so last_check survives restarts — and then
+            only the columns that changed (see POLL_SAVE_*).
+
+            The row is what marks a fill / resolution as announced across
+            restarts, so it is written only once the chat's outbox has
+            drained (normally by the next poll): if the process dies in
+            between, the alert is repeated after the restart instead of
+            lost. A wallet that was removed meanwhile (or removed and
+            re-added, i.e. a different object) is never written.
+            """
             level = w.unsaved
             if (
                 (level or (time.time() - w.last_saved) >= WATCH_PERSIST_INTERVAL_S)
@@ -8965,234 +9246,448 @@ async def poll_loop(app: Application):
                 try:
                     await asyncio.to_thread(persist_poll_state, w, level, params)
                 except BaseException:
-                    # Keep the change pending so the next cycle retries it.
+                    # Keep the change pending so the next poll retries it.
                     w.unsaved = max(w.unsaved, level)
                     raise
                 w.last_saved = time.time()
 
-        async def _poll_address(watchers: list[tuple[int, WatchedWallet]]):
-            """Fetch one address once per cycle and fan the shared result out
-            to every due (chat, wallet) watcher of that address — a wallet
-            watched by N chats used to cost N× the API calls."""
-            async with sem:
-                try:
-                    now = time.time()
-                    due: list[tuple[int, WatchedWallet]] = []
-                    for chat_id, w in watchers:
-                        # The cycle iterates a list() snapshot, so a /unwatch
-                        # (or bulk delete) that landed since must not be
-                        # polled — or written back later.
-                        if watched.get(chat_id, {}).get(w.address) is not w:
-                            continue
-                        # Per-wallet interval gating (0 = use global).
-                        if (
-                            w.poll_interval_s
-                            and (now - w.last_check) < w.poll_interval_s
-                        ):
-                            continue
-                        # Rate-limit cooldown gate: skip until the backoff
-                        # window (set below on a 429) expires.
-                        if w.rate_limit_until and now < w.rate_limit_until:
-                            continue
-                        due.append((chat_id, w))
-                    if not due:
-                        return
+        def _start_positions(addr_key: str, address: str) -> tuple[float, asyncio.Task]:
+            """Start the (one) /v1/positions refresh of an address."""
+            refresh = (
+                time.time(),
+                asyncio.create_task(
+                    fetch_positions(session, address), name=f"positions:{addr_key}"
+                ),
+            )
+            _positions_inflight[addr_key] = refresh
+            return refresh
 
-                    address = due[0][1].address
-                    addr_key = address.lower()
-                    cached_pos = _addr_positions.get(addr_key)
-                    # Positions are refreshed on their own (slower) cadence;
-                    # fills are fetched every cycle. When the refresh is due
-                    # both go out in parallel — they're independent reads
-                    # keyed on the same wallet. Each helper internally
-                    # swallows exceptions and returns None.
-                    positions_due = (
+        async def _poll_address(
+            addr_key: str,
+            watchers: list[tuple[int, WatchedWallet]],
+            idle_until: float,
+        ) -> None:
+            """One poll of one address: fetch its fills (and its positions
+            when due) once and fan the result out to every due (chat, wallet)
+            watcher — a wallet watched by N chats costs one set of API calls,
+            not N. ``idle_until`` (monotonic) is how long a poll with no fill
+            to announce may wait for a slow positions refresh and still be
+            done in time for the address's next turn."""
+            now = time.time()
+            # Polls come up once per turn of the poll clock, so a wallet
+            # with an interval of its own is due on the turn nearest to it.
+            # Without the slack, the time its last poll took would push every
+            # one of them a whole turn further.
+            slack = poll_state["interval"] / 2
+            due: list[tuple[int, WatchedWallet]] = []
+            for chat_id, w in watchers:
+                # ``watchers`` is the supervisor's index, up to a moment old:
+                # a /unwatch (or bulk delete) that landed since must not be
+                # polled — or written back later.
+                if watched.get(chat_id, {}).get(w.address) is not w:
+                    continue
+                # Per-wallet interval gating (0 = use global).
+                if (
+                    w.poll_interval_s
+                    and (now - w.last_check) < w.poll_interval_s - slack
+                ):
+                    continue
+                # Rate-limit cooldown gate: skip until the backoff window
+                # (set on a 429) expires.
+                if w.rate_limit_until and now < w.rate_limit_until:
+                    continue
+                due.append((chat_id, w))
+            if not due:
+                return
+            address = due[0][1].address
+
+            async with sem:
+                # Positions are refreshed on their own (slower) cadence and
+                # right after a new fill; fills are fetched on every poll. A
+                # refresh that is due goes out alongside the fills request —
+                # they're independent reads of the same wallet.
+                cached_pos = _addr_positions.get(addr_key)
+                refresh = _positions_inflight.get(addr_key)
+                if (
+                    refresh is None
+                    and (
                         cached_pos is None
                         or POSITIONS_POLL_INTERVAL_S <= 0
                         or (now - cached_pos[0]) >= POSITIONS_POLL_INTERVAL_S
+                        # Still owed since a fill (the refresh sent for it
+                        # failed, or an older one was on its way).
+                        or addr_key in _positions_stale
                         # With position cards on, a close waiting for its
                         # confirming response shouldn't sit out the cadence.
-                        or (
-                            POSITION_CARDS
-                            and any(w.pending_closed for _, w in due)
-                        )
+                        or (POSITION_CARDS and any(w.pending_closed for _, w in due))
                     )
-                    positions_raw = None
-                    positions_reused = False
-                    if positions_due:
-                        positions_raw, matches_raw = await asyncio.gather(
-                            fetch_positions(session, address),
-                            fetch_order_matches(session, address, first=20),
-                        )
-                    else:
-                        matches_raw = await fetch_order_matches(
-                            session, address, first=20
-                        )
-                    matches_ok = isinstance(matches_raw, list)
-                    matches: list[dict] = matches_raw if matches_ok else []
-                    match_keys = [match_key(m) for m in matches]
-                    if not positions_due:
-                        # A fill we haven't seen changes the holdings right
-                        # now — refresh positions immediately so 已平仓 /
-                        # alert bookkeeping doesn't wait for the cadence.
-                        prev_keys = _addr_match_keys.get(addr_key)
-                        if (
-                            matches_ok
-                            and prev_keys is not None
-                            and any(k not in prev_keys for k in match_keys)
-                        ):
-                            positions_raw = await fetch_positions(session, address)
-                        else:
-                            # Not due this cycle: reuse the last good payload
-                            # so downstream diff / alert logic sees a stable
-                            # list.
-                            positions_reused = True
-                    if matches_ok:
-                        _addr_match_keys[addr_key] = set(match_keys)
+                    # These are paced; one that gets no slot now asks again
+                    # on the next poll.
+                    and _positions_slot()
+                ):
+                    refresh = _start_positions(addr_key, address)
 
-                    rl_results = [
-                        r for r in (positions_raw, matches_raw)
-                        if isinstance(r, RateLimited)
-                    ]
-                    rl_hit = bool(rl_results)
-                    rl_retry_after = max(
-                        ((r.retry_after_s or 0) for r in rl_results),
-                        default=0.0,
+                matches_raw = await fetch_order_matches(session, address, first=20)
+            matches_ok = isinstance(matches_raw, list)
+            matches: list[dict] = matches_raw if matches_ok else []
+            match_keys = [match_key(m) for m in matches]
+            addr_new = False
+            if matches_ok:
+                prev_keys = _addr_match_keys.get(addr_key)
+                addr_new = prev_keys is not None and any(
+                    k not in prev_keys for k in match_keys
+                )
+                _addr_match_keys[addr_key] = set(match_keys)
+            # Fills some due watcher has not announced yet — the ones that
+            # are about to be rendered.
+            fresh = [
+                m
+                for m, k in zip(matches, match_keys)
+                if any(k not in w.order_match_snapshot for _, w in due)
+            ]
+            if addr_new:
+                _positions_stale[addr_key] = now
+            if (addr_new or (fresh and cached_pos is None)) and refresh is None:
+                # A fill we haven't seen changes the holdings right now —
+                # refresh positions immediately (never paced) so the card's
+                # total and the 已平仓 / alert bookkeeping don't wait for the
+                # cadence.
+                refresh = _start_positions(addr_key, address)
+            # Only a payload requested since the fill showed up can describe
+            # the holdings after it.
+            stale_since = _positions_stale.get(addr_key, 0.0)
+            mono = time.monotonic()
+            if fresh:
+                # An alert in hand is never held hostage by a slow endpoint.
+                # What its card would still like to have — the post-fill
+                # positions, and for a market never seen before the payload
+                # with its title and link — is fetched in parallel and gets
+                # FILL_POSITIONS_WAIT_S, no more.
+                wait_until = mono
+                waits: list = []
+                if (
+                    refresh is not None
+                    and refresh[0] >= stale_since
+                    and not refresh[1].done()
+                ):
+                    waits.append(refresh[1])
+                unseen = [
+                    mid
+                    for m in fresh
+                    if (mid := _match_market_id(m)) and str(mid) not in market_cache
+                ]
+                warm_up = None
+                if unseen:
+                    warm_up = asyncio.ensure_future(
+                        _fetch_markets(session, unseen, stale_ok=True)
                     )
+                    waits.append(warm_up)
+                if waits:
+                    await asyncio.wait(waits, timeout=FILL_POSITIONS_WAIT_S)
+                if warm_up is not None and not warm_up.done():
+                    # Only this wait is given up; the market fetches
+                    # themselves are shared and carry on.
+                    warm_up.cancel()
+            else:
+                # With no fill waiting, the refresh and any market payload
+                # not in the cache yet get the time this address would spend
+                # idle anyway. What is slower than that is picked up by a
+                # later poll, and the fills keep being checked on schedule
+                # (``idle_until`` leaves this poll time to wrap up before the
+                # address's next turn).
+                wait_until = min(mono + FILL_POSITIONS_WAIT_S, idle_until)
+                if refresh is not None and not refresh[1].done() and wait_until > mono:
+                    await asyncio.wait([refresh[1]], timeout=wait_until - mono)
 
-                    # Anything but a list (None / RateLimited) is a failed
-                    # fetch for the diff + error accounting downstream.
-                    if isinstance(positions_raw, list):
-                        positions = positions_raw
-                        positions_by_key = {pos_key(p): p for p in positions}
-                        pos_market_ids = frozenset(
-                            p.get("marketId") for p in positions if p.get("marketId")
-                        )
-                        positions_stamp = now
-                        positions_ok = True
-                        _addr_positions[addr_key] = (
-                            now, positions, positions_by_key, pos_market_ids
-                        )
-                        # Let a resolution seen in the positions payload expire
-                        # the cached market early (see _invalidate_resolved_markets).
-                        _invalidate_resolved_markets(positions)
-                    elif positions_reused:
+            # ---- the positions refresh, if one finished ------------------
+            fetched = None
+            refresh_done = False
+            refresh_pending = False
+            if refresh is not None:
+                if refresh[1].done():
+                    refresh_done = True
+                    if _positions_inflight.get(addr_key) is refresh:
+                        del _positions_inflight[addr_key]
+                    if not refresh[1].cancelled():
+                        fetched = refresh[1].result()
+                else:
+                    refresh_pending = True
+
+            rl_results = [
+                r for r in (fetched, matches_raw) if isinstance(r, RateLimited)
+            ]
+            rl_hit = bool(rl_results)
+            rl_retry_after = max(
+                ((r.retry_after_s or 0) for r in rl_results),
+                default=0.0,
+            )
+
+            # Anything but a list (None / RateLimited) is a failed fetch for
+            # the diff + error accounting downstream.
+            if isinstance(fetched, list):
+                positions = fetched
+                positions_by_key = {pos_key(p): p for p in positions}
+                pos_market_ids = frozenset(
+                    p.get("marketId") for p in positions if p.get("marketId")
+                )
+                positions_stamp = refresh[0]
+                positions_ok = True
+                _addr_positions[addr_key] = (
+                    positions_stamp, positions, positions_by_key, pos_market_ids
+                )
+                if positions_stamp >= stale_since:
+                    _positions_stale.pop(addr_key, None)
+                # Let a resolution seen in the positions payload expire
+                # the cached market early (see _invalidate_resolved_markets).
+                _invalidate_resolved_markets(positions)
+            elif refresh_done:
+                positions, positions_by_key = [], {}
+                pos_market_ids = frozenset()
+                positions_stamp = 0.0
+                positions_ok = False
+            else:
+                # No refresh this poll, or one still on its way: work from
+                # the last good payload so the diff / alert logic sees a
+                # stable list.
+                cached_pos = _addr_positions.get(addr_key)
+                if cached_pos is not None:
+                    (
+                        positions_stamp, positions, positions_by_key, pos_market_ids
+                    ) = cached_pos
+                    positions_ok = True
+                else:
+                    positions, positions_by_key = [], {}
+                    pos_market_ids = frozenset()
+                    positions_stamp = 0.0
+                    positions_ok = False
+            fetch_failed = not matches_ok or (refresh_done and not positions_ok)
+            clean = not fetch_failed and not refresh_pending
+            # A fill card quotes the holding only from a payload requested
+            # since the fill showed up: an older one may predate it.
+            card_positions = positions_by_key if positions_stamp >= stale_since else {}
+
+            # Annotate positions/matches with their market payloads exactly
+            # once — the dicts are shared by every watcher. Cached markets
+            # cost a dict lookup, an expired one is used as is while it
+            # refreshes in the background, and one never seen before is
+            # waited for briefly (it carries the title and link of the card).
+            market_ids = [
+                *pos_market_ids,
+                *(mid for m in matches if (mid := _match_market_id(m))),
+            ]
+            markets = await _fetch_markets(
+                session,
+                market_ids,
+                stale_ok=True,
+                timeout=max(0.0, wait_until - time.monotonic()),
+            )
+            for p in positions:
+                p["_market"] = markets.get(p.get("marketId"), {})
+            # Only matches some watcher hasn't seen yet get rendered, so
+            # only those need the merged market dict.
+            for m in fresh:
+                mid = _match_market_id(m)
+                payload = markets.get(mid)
+                if not payload:
+                    # Its market payload is late: the copy nested in the
+                    # wallet's position has the title and slug as well.
+                    payload = next(
                         (
-                            positions_stamp, positions, positions_by_key, pos_market_ids
-                        ) = cached_pos
-                        positions_ok = True
-                    else:
-                        positions, positions_by_key = [], {}
-                        pos_market_ids = frozenset()
-                        positions_stamp = 0.0
-                        positions_ok = False
+                            p["market"]
+                            for p in positions
+                            if p.get("marketId") == mid
+                            and isinstance(p.get("market"), dict)
+                        ),
+                        None,
+                    )
+                _backfill_match_market(m, payload)
+            settled = {
+                mid: mk for mid, mk in markets.items() if _market_settled(mk)
+            }
 
-                    # Annotate positions/matches with their market payloads
-                    # exactly once — the dicts are shared by every watcher.
-                    # Cached markets cost a dict lookup; an expired one is
-                    # used as is while it refreshes in the background.
-                    market_ids = [
-                        *pos_market_ids,
-                        *(mid for m in matches if (mid := _match_market_id(m))),
-                    ]
-                    markets = await _fetch_markets(session, market_ids, stale_ok=True)
-                    for p in positions:
-                        p["_market"] = markets.get(p.get("marketId"), {})
-                    # Only matches some watcher hasn't seen yet get rendered,
-                    # so only those need the merged market dict.
-                    for m, k in zip(matches, match_keys):
-                        for _, w in due:
-                            if k not in w.order_match_snapshot:
-                                _backfill_match_market(
-                                    m, markets.get(_match_market_id(m))
-                                )
-                                break
-                    settled = {
-                        mid: mk for mid, mk in markets.items() if _market_settled(mk)
-                    }
+            notified: list[tuple[int, WatchedWallet]] = []
+            for chat_id, w in due:
+                # The fetches above yield to the handlers: skip a wallet that
+                # was removed, or whose chat was paused, meanwhile.
+                if (
+                    watched.get(chat_id, {}).get(w.address) is not w
+                    or chat_id in paused_chats
+                ):
+                    continue
+                try:
+                    if _process_watcher(
+                        chat_id,
+                        w,
+                        rl_hit=rl_hit,
+                        rl_retry_after=rl_retry_after,
+                        fetch_failed=fetch_failed,
+                        clean=clean,
+                        positions_ok=positions_ok,
+                        matches_ok=matches_ok,
+                        positions=positions,
+                        positions_stamp=positions_stamp,
+                        positions_by_key=positions_by_key,
+                        card_positions=card_positions,
+                        matches=matches,
+                        match_keys=match_keys,
+                        markets=markets,
+                        settled=settled,
+                    ):
+                        notified.append((chat_id, w))
+                except Exception as e:
+                    logger.exception(
+                        f"Poll error {w.address} (chat {chat_id}): {e}"
+                    )
+            # Every chat has been told; now the (slower) bookkeeping.
+            for chat_id, w in notified:
+                try:
+                    await _persist_watcher(chat_id, w)
+                except Exception as e:
+                    logger.exception(
+                        f"Poll error {w.address} (chat {chat_id}): {e}"
+                    )
 
-                    for chat_id, w in due:
-                        # The fetches above (and other watchers' writes)
-                        # yield to the handlers: skip a wallet that was
-                        # removed, or whose chat was paused, meanwhile.
-                        if (
-                            watched.get(chat_id, {}).get(w.address) is not w
-                            or chat_id in paused_chats
-                        ):
+        async def _address_loop(addr_key: str) -> None:
+            """Poll one address, once per turn of the poll clock, until
+            nobody watches it.
+
+            The address has a fixed place on the clock — ``phase``, a
+            fraction of a turn derived from the address — and polls each
+            time the clock passes it. Whatever happened before (a start-up
+            batch, a pause, an API stall that releases every request at
+            once), the fleet falls back into the same evenly spread stream
+            of requests instead of staying bunched up and hitting the API in
+            bursts.
+            """
+            phase = zlib.crc32(addr_key.encode()) / 2**32
+            last_turn = float("-inf")
+            while True:
+                # Pre-emptive throttle: if the API says the quota of its
+                # current window is nearly spent, sit the window out instead
+                # of burning the last requests and tripping the 429 backoff
+                # of every wallet at once.
+                pause_s = _rate_limit_pause_s()
+                if pause_s > 0:
+                    mono = time.monotonic()
+                    if mono >= rl_pause_logged_until[0]:
+                        rl_pause_logged_until[0] = mono + pause_s
+                        logger.info(
+                            "Rate-limit budget low (%s/%s remaining); pausing "
+                            "polling %.1fs",
+                            rate_limit_state.get("remaining"),
+                            rate_limit_state.get("limit"),
+                            pause_s,
+                        )
+                    await asyncio.sleep(pause_s)
+                # The next time the clock passes this address — never the
+                # turn just used. A poll that took longer than a turn waits
+                # for its place like everyone else.
+                earliest = max(clock.turns(time.monotonic()), last_turn + 0.5)
+                turn = math.floor(earliest - phase) + 1 + phase
+                while (delay := clock.when(turn) - time.monotonic()) > 0:
+                    try:
+                        # Woken early when the cadence changes: the turn
+                        # stays, the time it comes up has moved.
+                        await asyncio.wait_for(clock.changed.wait(), delay)
+                    except asyncio.TimeoutError:
+                        pass
+                last_turn = turn
+                watchers = groups.get(addr_key)
+                if not watchers:
+                    # Unwatched (or only by paused chats). The supervisor
+                    # starts a new loop if that changes.
+                    return
+                try:
+                    await _poll_address(
+                        addr_key,
+                        watchers,
+                        clock.when(turn + 1)
+                        - min(POLL_WRAP_UP_S, clock.interval / 4),
+                    )
+                except Exception as e:
+                    logger.exception(f"Poll error {addr_key}: {e}")
+
+        fast_on_hold = False
+        try:
+            while True:
+                try:
+                    # Who watches what. A wallet watched by N chats is one
+                    # address, fetched once per poll.
+                    index: dict[str, list[tuple[int, WatchedWallet]]] = {}
+                    for chat_id, wallets in list(watched.items()):
+                        if chat_id in paused_chats:
+                            # Telegram won't deliver to this chat (see
+                            # _pause_chat); don't spend API quota on it.
                             continue
-                        try:
-                            await _process_watcher(
-                                chat_id,
-                                w,
-                                rl_hit=rl_hit,
-                                rl_retry_after=rl_retry_after,
-                                positions_ok=positions_ok,
-                                matches_ok=matches_ok,
-                                positions=positions,
-                                positions_stamp=positions_stamp,
-                                positions_by_key=positions_by_key,
-                                matches=matches,
-                                match_keys=match_keys,
-                                markets=markets,
-                                settled=settled,
+                        for addr, w in list(wallets.items()):
+                            index.setdefault(addr.lower(), []).append((chat_id, w))
+                    groups = index
+
+                    interval = poll_interval_for(len(index))
+                    clock.set_interval(interval)
+                    poll_state["interval"] = interval
+                    poll_state["addresses"] = len(index)
+                    hold_s = poll_fast_hold_s()
+                    on_hold = hold_s > 0 and interval > poll_interval_for(
+                        len(index), now=float("inf")
+                    )
+                    if on_hold != fast_on_hold:
+                        fast_on_hold = on_hold
+                        if on_hold:
+                            logger.info(
+                                "API answered 429: polling every %gs for the "
+                                "next %ds before speeding up again",
+                                interval,
+                                int(hold_s),
                             )
-                        except Exception as e:
-                            logger.exception(
-                                f"Poll error {w.address} (chat {chat_id}): {e}"
+                        else:
+                            logger.info(
+                                "Polling every %gs again (%d wallets)",
+                                interval,
+                                len(index),
+                            )
+
+                    # Housekeeping: refresh which markets carry price alerts
+                    # (short market-cache TTL) and drop per-address state of
+                    # wallets nobody watches anymore.
+                    _refresh_alert_market_ids()
+                    for stale_addr in [a for a in _addr_positions if a not in index]:
+                        _addr_positions.pop(stale_addr, None)
+                    for stale_addr in [a for a in _addr_match_keys if a not in index]:
+                        _addr_match_keys.pop(stale_addr, None)
+                    for stale_addr in [a for a in _positions_inflight if a not in index]:
+                        _positions_inflight.pop(stale_addr)[1].cancel()
+                    for stale_addr in [a for a in _positions_stale if a not in index]:
+                        _positions_stale.pop(stale_addr, None)
+
+                    for addr_key, task in list(loops.items()):
+                        if task.done():
+                            del loops[addr_key]
+                            if not task.cancelled() and task.exception() is not None:
+                                logger.error(
+                                    "Poll loop of %s died: %r", addr_key, task.exception()
+                                )
+                    for addr_key in index:
+                        if addr_key not in loops:
+                            loops[addr_key] = asyncio.create_task(
+                                _address_loop(addr_key), name=f"poll:{addr_key}"
                             )
                 except Exception as e:
-                    addr0 = watchers[0][1].address if watchers else "?"
-                    logger.exception(f"Poll error {addr0}: {e}")
+                    # Never let a supervisor hiccup stop the polling.
+                    logger.exception(f"poll_loop supervisor error: {e}")
+                await asyncio.sleep(POLL_SUPERVISE_S)
+        finally:
+            children = [
+                *loops.values(),
+                *(task for _started, task in _positions_inflight.values()),
+            ]
+            for task in children:
+                task.cancel()
+            if children:
+                await asyncio.gather(*children, return_exceptions=True)
+            _positions_inflight.clear()
+            _positions_stale.clear()
 
-        while True:
-            try:
-                cycle_started = time.monotonic()
-                # Group watchers by address so a wallet watched by N chats
-                # is fetched once per cycle instead of N times.
-                groups: dict[str, list[tuple[int, WatchedWallet]]] = {}
-                for chat_id, wallets in list(watched.items()):
-                    if chat_id in paused_chats:
-                        # Telegram won't deliver to this chat (see
-                        # _pause_chat); don't spend API quota on it.
-                        continue
-                    for addr, w in list(wallets.items()):
-                        groups.setdefault(addr.lower(), []).append((chat_id, w))
-
-                # Per-cycle housekeeping: refresh which markets carry price
-                # alerts (short market-cache TTL) and drop per-address poll
-                # state for wallets nobody watches anymore.
-                _refresh_alert_market_ids()
-                for stale_addr in [a for a in _addr_positions if a not in groups]:
-                    _addr_positions.pop(stale_addr, None)
-                for stale_addr in [a for a in _addr_match_keys if a not in groups]:
-                    _addr_match_keys.pop(stale_addr, None)
-
-                tasks = [_poll_address(group) for group in groups.values()]
-                if tasks:
-                    await asyncio.gather(*tasks, return_exceptions=True)
-
-                elapsed = time.monotonic() - cycle_started
-                sleep_s = max(0.0, POLL_INTERVAL - elapsed)
-                # Pre-emptive throttle: if the API says the per-minute budget
-                # is nearly spent, wait for the window to reset instead of
-                # burning the last requests and tripping 429 backoff on
-                # every wallet at once.
-                pause_s = _rate_limit_pause_s()
-                if pause_s > sleep_s:
-                    logger.info(
-                        "Rate-limit budget low (%s/%s remaining); pausing poll "
-                        "loop %.1fs",
-                        rate_limit_state.get("remaining"),
-                        rate_limit_state.get("limit"),
-                        pause_s,
-                    )
-                    sleep_s = pause_s
-            except Exception as e:
-                # Never let a cycle-level failure kill the loop — polling
-                # silently stopping is worse than one skipped cycle.
-                logger.exception(f"poll_loop cycle error: {e}")
-                sleep_s = POLL_INTERVAL
-            await asyncio.sleep(sleep_s)
 
 # ==================== Main ====================
 
@@ -9228,6 +9723,40 @@ async def on_error(update: object, ctx: ContextTypes.DEFAULT_TYPE):
     makes those silent failures visible.
     """
     logger.error("Unhandled exception while processing update: %s", update, exc_info=ctx.error)
+
+
+def _telegram_request() -> HTTPXRequest:
+    """The bot's connection pool to Telegram: the library's default size,
+    with idle connections kept much longer than httpx's 5 s (see
+    TELEGRAM_KEEPWARM_S)."""
+    return HTTPXRequest(
+        connection_pool_size=TELEGRAM_POOL_SIZE,
+        httpx_kwargs={
+            "limits": httpx.Limits(
+                max_connections=TELEGRAM_POOL_SIZE,
+                max_keepalive_connections=TELEGRAM_POOL_SIZE,
+                keepalive_expiry=TELEGRAM_KEEPALIVE_EXPIRY_S,
+            )
+        },
+    )
+
+
+async def telegram_keepwarm_loop(app: Application) -> None:
+    """Keep a few connections to Telegram open and ready, so an alert never
+    starts with a TLS handshake (see TELEGRAM_KEEPWARM_S). Concurrent pings
+    each occupy a connection of their own — the same ones the pool hands to
+    the next messages."""
+    while True:
+        await asyncio.sleep(TELEGRAM_KEEPWARM_S)
+        results = await asyncio.gather(
+            *(app.bot.get_me() for _ in range(TELEGRAM_WARM_CONNECTIONS)),
+            return_exceptions=True,
+        )
+        failed = [r for r in results if isinstance(r, Exception)]
+        if failed:
+            # Telegram unreachable or throttling: the outbox deals with that
+            # for real messages; the next ping simply tries again.
+            logger.debug("Telegram keep-warm ping failed: %r", failed[0])
 
 
 class PerChatUpdateProcessor(BaseUpdateProcessor):
@@ -9429,6 +9958,8 @@ async def on_startup(app: Application):
             )
     _spawn_background(poll_loop(app), "poll_loop")
     _spawn_background(digest_loop(app), "digest_loop")
+    if TELEGRAM_KEEPWARM_S > 0:
+        _spawn_background(telegram_keepwarm_loop(app), "telegram_keepwarm")
 
 
 def main():
@@ -9440,6 +9971,7 @@ def main():
     app = (
         Application.builder()
         .token(TELEGRAM_BOT_TOKEN)
+        .request(_telegram_request())
         .concurrent_updates(PerChatUpdateProcessor(UPDATE_CONCURRENCY))
         .build()
     )
