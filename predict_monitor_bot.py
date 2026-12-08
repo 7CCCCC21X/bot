@@ -1,5 +1,6 @@
 import os
 import asyncio
+import bisect
 import html
 import logging
 import math
@@ -121,15 +122,52 @@ POLL_INTERVAL_MIN = min(POLL_INTERVAL, max(0.2, _env_float("POLL_INTERVAL_MIN", 
 POLL_BUDGET_RPS = max(1.0, _env_float("POLL_BUDGET_RPS", 120.0))
 POLL_FAST_COOLDOWN_S = max(0.0, _env_float("POLL_FAST_COOLDOWN_S", 600.0))
 POLL_FAST_COOLDOWN_MAX_S = max(POLL_FAST_COOLDOWN_S, 6 * 3600.0)
-# Scheduled /v1/positions refreshes (the POSITIONS_POLL_INTERVAL_S cadence —
-# never the refresh a new fill triggers) share this many requests per second
-# on top of the fills budget. They are bookkeeping: when more are due at once
-# than this covers (start-up, wallets leaving a 429 backoff together,
-# position cards on a big fleet) the surplus runs a poll or two later instead
-# of piling onto the fills traffic.
+# /v1/positions requests per second, on top of the fills budget. Scheduled
+# refreshes (the POSITIONS_POLL_INTERVAL_S cadence) wait for it: they are
+# bookkeeping, and when more are due at once than this covers (start-up,
+# wallets leaving a 429 backoff together, position cards on a big fleet) the
+# surplus runs a poll or two later instead of piling onto the fills traffic
+# — whoever was turned away first goes first. The refresh a new fill
+# triggers never waits, but it is counted, like every further page of a
+# large wallet, and the scheduled ones make room for it.
 POSITIONS_BUDGET_RPS = max(
     1.0, _env_float("POSITIONS_BUDGET_RPS", POLL_BUDGET_RPS / 2)
 )
+# POLL_INTERVAL_MIN and POLL_BUDGET_RPS can also be set from Telegram:
+# /speedtest measures the deployment (API and Telegram round trips, the
+# request quota, where the time of real alerts goes) and offers the values
+# that fit it. A value set that way is stored in the database and replaces
+# the environment's one until it is reset.
+_POLL_TUNING_ENV = (POLL_INTERVAL_MIN, POLL_BUDGET_RPS)
+_POSITIONS_BUDGET_PINNED = bool(os.environ.get("POSITIONS_BUDGET_RPS", "").strip())
+POLL_INTERVAL_MIN_LIMITS = (0.2, 60.0)
+POLL_BUDGET_RPS_LIMITS = (1.0, 2000.0)
+
+
+def set_poll_tuning(
+    interval_min: float | None = None, budget_rps: float | None = None
+) -> None:
+    """Set the cadence knobs for the running bot; ``None`` puts a knob back
+    to the environment's value. The poll supervisor follows within a second."""
+    global POLL_INTERVAL_MIN, POLL_BUDGET_RPS, POSITIONS_BUDGET_RPS
+    env_min, env_budget = _POLL_TUNING_ENV
+    lo, hi = POLL_INTERVAL_MIN_LIMITS
+    POLL_INTERVAL_MIN = (
+        env_min if interval_min is None else min(max(lo, float(interval_min)), hi)
+    )
+    lo, hi = POLL_BUDGET_RPS_LIMITS
+    POLL_BUDGET_RPS = (
+        env_budget if budget_rps is None else min(max(lo, float(budget_rps)), hi)
+    )
+    if not _POSITIONS_BUDGET_PINNED:
+        POSITIONS_BUDGET_RPS = max(1.0, POLL_BUDGET_RPS / 2)
+
+
+def poll_tuning_is_default() -> bool:
+    """True while the cadence knobs are the environment's own."""
+    return (POLL_INTERVAL_MIN, POLL_BUDGET_RPS) == _POLL_TUNING_ENV
+
+
 # How often the poll supervisor re-reads the watch lists (a newly watched
 # address gets its first poll within this long).
 POLL_SUPERVISE_S = 1.0
@@ -144,6 +182,18 @@ try:
     POLL_CONCURRENCY = max(1, int(os.environ.get("POLL_CONCURRENCY", "64") or 64))
 except ValueError:
     POLL_CONCURRENCY = 64
+# Connections the poll loop may hold open: one for every fills request
+# allowed in flight, as many again for /v1/positions, the rest for markets.
+POLL_CONNECTIONS = max(100, POLL_CONCURRENCY * 2 + 16)
+# /v1/positions refreshes that may be in flight at once. If that endpoint
+# hangs (its requests time out after 15 s) while fills still answer, every
+# wallet would otherwise end up holding one, all of the loop's connections
+# would be taken, and the fills requests would queue behind them. What the
+# fills requests and the (at most eight) market fetches need stays free; the
+# scheduled refreshes stop a little earlier still and leave the last few to
+# the refreshes that new fills trigger.
+POSITIONS_RUNNING_LIMIT = POLL_CONNECTIONS - POLL_CONCURRENCY - 8
+POSITIONS_RUNNING_MAX = POSITIONS_RUNNING_LIMIT - 8
 # A fill card shows the wallet's total holding, which needs a /v1/positions
 # refresh taken after the fill (and, for a market never seen before, its
 # /v1/markets payload for the title and link). The alert waits for those at
@@ -170,9 +220,10 @@ try:
     MIN_FILL_USD = float(os.environ.get("MIN_FILL_USD", "1") or 1)
 except ValueError:
     MIN_FILL_USD = 1.0
-# Address used by /speedtest to probe the matches API. Defaults to a known
-# active wallet so the call returns a realistic, non-empty payload; override
-# via env var if that wallet ever quietens down.
+# Address /speedtest asks the API about while no wallet is watched (with
+# watched wallets it uses those). Defaults to a known active wallet so the
+# call returns a realistic, non-empty payload; override via env var if that
+# wallet ever quietens down.
 SPEEDTEST_ADDRESS = os.environ.get(
     "SPEEDTEST_ADDRESS",
     "0x4338bcDA5038Eb9efCdF53Be48d74b2aA04Be27A",
@@ -523,13 +574,23 @@ paused_chats: dict[int, float] = {}
 # created_at. Populated by load_state and kept in sync by insert_alert /
 # delete_alert so the poll loop never hits SQLite just to learn "no alerts".
 alerts_cache: dict[int, list[dict]] = {}
-# Rolling per-endpoint API status log. Each entry is (epoch_s, label) where
-# label ∈ {"ok", "429", "5xx", "timeout", "other"}. Powers /apistatus. Capped
-# at 2000 entries per endpoint (~roughly the last several hours of polling).
+# Rolling per-endpoint API status counts, one [minute, {label: count}] entry
+# per minute with traffic, label ∈ {"ok", "429", "5xx", "timeout", "other"}.
+# Powers /apistatus and /speedtest. (This used to be a log of the last 2000
+# requests per endpoint — less than a minute of polling on a busy bot, so the
+# "last 30 min" figures and any 429 older than that were silently lost.)
+API_STATS_MINUTES = 90
 api_stats: dict[str, deque] = {
-    "positions": deque(maxlen=2000),
-    "matches": deque(maxlen=2000),
-    "markets": deque(maxlen=2000),
+    "positions": deque(maxlen=API_STATS_MINUTES),
+    "matches": deque(maxlen=API_STATS_MINUTES),
+    "markets": deque(maxlen=API_STATS_MINUTES),
+}
+# (epoch_s, milliseconds) of the most recent successful requests per endpoint
+# — time to the response headers.
+api_latency: dict[str, deque] = {
+    "positions": deque(maxlen=1500),
+    "matches": deque(maxlen=1500),
+    "markets": deque(maxlen=1500),
 }
 NOTIFY_MODES = ("split", "merged")
 db_lock = threading.Lock()
@@ -669,23 +730,165 @@ I18N = {
         "admin_wl_removed": "🗑 Removed chat <code>{chat_id}</code> from whitelist.",
         "admin_wl_not_found": "Chat <code>{chat_id}</code> is not whitelisted.",
         "admin_wl_bad_id": "Chat id must be an integer.",
-        "speedtest_running": "🧪 Running API speed test...",
-        "speedtest_report": (
-            "<b>🧪 API speed test</b> (orders/matches)\n"
-            "addr: <code>{address}</code>\n"
-            "{total} requests / {elapsed:.1f}s\n"
-            "<pre>{table}</pre>\n"
-            "Suggested min interval: <b>{recommend}</b>\n"
-            "First 429 at: {first_429}\n"
-            "Current poll interval: {poll_interval}s\n"
-            "Last Retry-After: {retry_after}\n"
-            "<i>{note}</i>"
+        "speedtest_running": "🧪 Measuring…",
+        "speedtest_ramp_running": (
+            "🧪 Quota test running, about {seconds}s. Polling is paused "
+            "meanwhile; fills from these seconds are reported right after."
         ),
-        "speedtest_note_ip": (
-            "Normal polling kept running during the test; rate limit is "
-            "IP-scoped, so an instant burst can briefly delay other "
-            "wallets. Re-check /apistatus after ~1 min."
+        "speedtest_busy": "A speed test is already running.",
+        "speedtest_title": "<b>🧪 Speed test</b>",
+        "speedtest_cadence": (
+            "<b>📡 Polling now</b>\n"
+            "{wallets} wallets · each checked for fills every {interval}s · "
+            "≈{rate} API requests/s in total\n"
+            "Settings: minimum interval {floor}s · fills budget {budget} req/s"
         ),
+        "speedtest_cadence_tuned": (
+            "\n(set with /speedtest — the environment says {floor}s / "
+            "{budget} req/s)"
+        ),
+        "speedtest_cadence_hold": (
+            "\n⚠️ After a recent 429 nothing is polled faster than every "
+            "{floor}s for another {minutes} min."
+        ),
+        "speedtest_recent_429": "\n⚠️ HTTP 429 in the last 30 min: {count}",
+        "speedtest_rl_headers": (
+            "\nAPI rate-limit headers: limit {limit}, remaining {remaining}"
+        ),
+        "speedtest_rtt_title": (
+            "<b>⏱ Round trips</b> (recent real requests; * = measured just now)"
+        ),
+        "speedtest_pipe_title": (
+            "<b>🔔 Where the time of the last {count} new fills went</b>"
+        ),
+        "speedtest_stage_chain_api": "on-chain → visible in the API",
+        "speedtest_stage_api_seen": "visible → seen by the bot",
+        "speedtest_stage_chain_seen": "on-chain → seen by the bot",
+        "speedtest_stage_seen_queued": "seen → card ready",
+        "speedtest_stage_queued_sent": "card → delivered (Telegram)",
+        "speedtest_stage_total": "total: on-chain → delivered",
+        "speedtest_pipe_noholdings": (
+            "{count} of {total} cards went out without the holdings line "
+            "(positions took longer than {wait}s)."
+        ),
+        "speedtest_pipe_none": (
+            "<b>🔔 Alert timing</b>\n"
+            "No new fill since the bot started — the breakdown appears "
+            "after the first one."
+        ),
+        "speedtest_ramp_title": (
+            "<b>🚦 Quota test</b> (orders/matches, one second per rate)"
+        ),
+        "speedtest_ramp_not_run": (
+            "<b>🚦 Quota test</b>: not run. It steps the request rate up to "
+            "{top} req/s, one second per step (about {seconds}s, polling "
+            "paused meanwhile), and shows where the API starts answering 429."
+        ),
+        "speedtest_ramp_clean": "✅ No 429 up to {rate} req/s.",
+        "speedtest_ramp_hit": (
+            "⚠️ 429 from {rate} req/s on; highest rate without one: {clean} "
+            "req/s. The API answered normally again {recovered} later."
+        ),
+        "speedtest_ramp_hit_first": (
+            "⚠️ 429 already at {rate} req/s, the lowest rate tried ({ok} "
+            "requests got through in that second). The API answered normally "
+            "again {recovered} later."
+        ),
+        "speedtest_ramp_stuck": (
+            "⚠️ 429 from {rate} req/s on, and still throttled {seconds}s "
+            "later{retry}. The quota is evidently not counted per second, so "
+            "the rates above cannot be kept up — set the budget by hand "
+            "(/speedtest set)."
+        ),
+        "speedtest_ramp_errors": (
+            "⚠️ Too many failed requests at {rate} req/s (not 429s): the API "
+            "or this host's network did not keep up. That says nothing about "
+            "the quota."
+        ),
+        "speedtest_rec_title": "<b>✅ Recommendation</b>",
+        "speedtest_rec_no_data": "Not enough measurements yet.",
+        "speedtest_rec_change": (
+            "Minimum interval <b>{floor}s</b>, fills budget <b>{budget} "
+            "req/s</b> → each wallet checked every <b>{interval}s</b> (now "
+            "{now}s), ≈{rate} fills requests/s; average wait for the next "
+            "check {wait_now}s → {wait_new}s."
+        ),
+        "speedtest_rec_keep": (
+            "The current settings fit what was measured: each wallet is "
+            "checked every {interval}s (average wait {wait}s)."
+        ),
+        "speedtest_rec_basis_floor": (
+            "• Minimum interval: about twice the fills round trip ({rtt}); "
+            "checking more often than that gains little."
+        ),
+        "speedtest_rec_basis_budget": (
+            "• Budget: half of the {clean} req/s the quota test proved; the "
+            "rest is for positions, markets, commands and headroom."
+        ),
+        "speedtest_rec_budget_bound": (
+            "• The interval is set by the budget ({wallets} wallets ÷ "
+            "{budget} req/s), not by the minimum interval."
+        ),
+        "speedtest_rec_budget_more": (
+            " A higher budget needs a quota test that proves a higher rate: "
+            "/speedtest full &lt;max req/s&gt;."
+        ),
+        "speedtest_hint_429": (
+            "• There were 429s during normal polling: run the quota test to "
+            "see what the API really allows."
+        ),
+        "speedtest_hint_lag": (
+            "• on-chain → visible in the API ({lag}) is the API's own "
+            "indexing delay: the largest part, and nothing on the bot's "
+            "side shortens it."
+        ),
+        "speedtest_hint_positions": (
+            "• Cards wait {wait} for the positions after a fill (at most "
+            "{limit}s). A lower FILL_POSITIONS_WAIT_S sends them sooner, "
+            "more often without the holdings line."
+        ),
+        "speedtest_hint_positions_queue": (
+            "• {waiting} of {wallets} wallets are waiting in line for their "
+            "regular positions refresh: more are due than "
+            "POSITIONS_BUDGET_RPS={budget}/s covers. Fill alerts are not "
+            "affected; holdings, price alerts and resolution checks are "
+            "later. A higher budget (after a quota test) or a longer "
+            "POSITIONS_POLL_INTERVAL_S evens it out."
+        ),
+        "speedtest_hint_api_far": (
+            "• An API round trip takes {ms} ms: this host is far from the "
+            "API. A server closer to it gains more than any setting."
+        ),
+        "speedtest_hint_tg_far": (
+            "• A Telegram round trip takes {ms} ms. The Bot API is served "
+            "from Europe (Amsterdam); a host closer to it delivers sooner."
+        ),
+        "speedtest_hint_concurrency": (
+            "• POLL_CONCURRENCY={value} carries only about {rate} fills "
+            "requests/s at this round trip — raise it."
+        ),
+        "speedtest_note": (
+            "<i>/speedtest full [max req/s] — with the quota test · "
+            "/speedtest set &lt;seconds&gt; [budget] · /speedtest reset</i>"
+        ),
+        "speedtest_applied": (
+            "✅ Applied: minimum interval {floor}s, fills budget {budget} "
+            "req/s. In effect within a second, kept across restarts."
+        ),
+        "speedtest_reset_done": (
+            "↩️ Back to the environment's settings: minimum interval "
+            "{floor}s, fills budget {budget} req/s."
+        ),
+        "speedtest_usage": (
+            "Usage:\n"
+            "/speedtest — report\n"
+            "/speedtest full [max req/s] — with the quota test\n"
+            "/speedtest set <seconds 0.2-60> [budget 1-2000 req/s]\n"
+            "/speedtest reset — back to the environment's settings"
+        ),
+        "btn_speedtest_ramp": "🚦 Run the quota test",
+        "btn_speedtest_apply": "✅ Apply {floor}s / {budget} req/s",
+        "btn_speedtest_reset": "↩️ Reset to the environment's settings",
         "btn_wl_add": "➕ Add chat",
         "btn_wl_back": "⬅ Back",
         "wl_add_prompt": (
@@ -1207,22 +1410,145 @@ I18N = {
         "admin_wl_removed": "🗑 已移除 <code>{chat_id}</code> 白名单。",
         "admin_wl_not_found": "<code>{chat_id}</code> 不在白名单中。",
         "admin_wl_bad_id": "chat id 必须是整数。",
-        "speedtest_running": "🧪 API 速度测试中...",
-        "speedtest_report": (
-            "<b>🧪 API 速度测试</b> (orders/matches)\n"
-            "地址: <code>{address}</code>\n"
-            "共 {total} 次请求 / 用时 {elapsed:.1f}s\n"
-            "<pre>{table}</pre>\n"
-            "建议最小间隔: <b>{recommend}</b>\n"
-            "首次 429 间隔: {first_429}\n"
-            "当前轮询间隔：{poll_interval}s\n"
-            "最近 Retry-After: {retry_after}\n"
-            "<i>{note}</i>"
+        "speedtest_running": "🧪 测速中…",
+        "speedtest_ramp_running": (
+            "🧪 限额压测中，约 {seconds} 秒。期间暂停轮询，"
+            "这几秒内的成交会在压测结束后立即补发。"
         ),
-        "speedtest_note_ip": (
-            "测试期间正常轮询仍在跑；rate-limit 是 IP 级，瞬时打满会"
-            "短暂影响其他钱包查询，建议 1 分钟后再观察 /apistatus。"
+        "speedtest_busy": "已有测速在进行中。",
+        "speedtest_title": "<b>🧪 测速报告</b>",
+        "speedtest_cadence": (
+            "<b>📡 当前轮询</b>\n"
+            "{wallets} 个钱包 · 每个钱包每 {interval} 秒查一次成交 · "
+            "全部 API 请求约 {rate} 次/秒\n"
+            "设置：最小间隔 {floor} 秒 · 成交查询预算 {budget} 次/秒"
         ),
+        "speedtest_cadence_tuned": (
+            "\n（已用 /speedtest 调整；环境变量原值 {floor} 秒 / {budget} 次/秒）"
+        ),
+        "speedtest_cadence_hold": (
+            "\n⚠️ 近期出现过 429：未来 {minutes} 分钟内轮询不会快于每 {floor} 秒一次。"
+        ),
+        "speedtest_recent_429": "\n⚠️ 最近 30 分钟 HTTP 429：{count} 次",
+        "speedtest_rl_headers": (
+            "\nAPI 限流响应头：limit {limit}，remaining {remaining}"
+        ),
+        "speedtest_rtt_title": "<b>⏱ 往返耗时</b>（近期真实请求；* 为现场测量）",
+        "speedtest_pipe_title": "<b>🔔 最近 {count} 笔新成交的时间花在哪</b>",
+        "speedtest_stage_chain_api": "链上成交 → API 可查",
+        "speedtest_stage_api_seen": "API 可查 → 机器人发现",
+        "speedtest_stage_chain_seen": "链上成交 → 机器人发现",
+        "speedtest_stage_seen_queued": "发现 → 卡片生成",
+        "speedtest_stage_queued_sent": "卡片 → Telegram 送达",
+        "speedtest_stage_total": "合计：链上成交 → 送达",
+        "speedtest_pipe_noholdings": (
+            "其中 {count}/{total} 张卡片没带持仓行（持仓接口超过 {wait} 秒未返回）。"
+        ),
+        "speedtest_pipe_none": (
+            "<b>🔔 提醒耗时</b>\n"
+            "机器人启动后还没有发现新成交，出现第一笔后这里会显示各环节耗时。"
+        ),
+        "speedtest_ramp_title": "<b>🚦 限额压测</b>（orders/matches，每档 1 秒）",
+        "speedtest_ramp_not_run": (
+            "<b>🚦 限额压测</b>：未运行。会逐档加压到 {top} 次/秒"
+            "（每档 1 秒，共约 {seconds} 秒，期间暂停轮询），"
+            "找出 API 从哪一档开始返回 429。"
+        ),
+        "speedtest_ramp_clean": "✅ 一直到 {rate} 次/秒都没有 429。",
+        "speedtest_ramp_hit": (
+            "⚠️ {rate} 次/秒开始出现 429；没有 429 的最高一档是 {clean} 次/秒。"
+            "{recovered} 后 API 恢复正常。"
+        ),
+        "speedtest_ramp_hit_first": (
+            "⚠️ 最低一档 {rate} 次/秒就出现 429（这一秒只通过了 {ok} 个请求）。"
+            "{recovered} 后 API 恢复正常。"
+        ),
+        "speedtest_ramp_stuck": (
+            "⚠️ {rate} 次/秒开始出现 429，并且 {seconds} 秒后仍在限流{retry}。"
+            "说明限额不是按秒计的，上表各档速率无法长期维持——"
+            "请手动设置预算（/speedtest set）。"
+        ),
+        "speedtest_ramp_errors": (
+            "⚠️ {rate} 次/秒这一档失败请求过多（不是 429）："
+            "API 或本机网络跟不上，这不能说明限额。"
+        ),
+        "speedtest_rec_title": "<b>✅ 建议</b>",
+        "speedtest_rec_no_data": "测量数据还不够。",
+        "speedtest_rec_change": (
+            "最小间隔 <b>{floor} 秒</b>、成交查询预算 <b>{budget} 次/秒</b> → "
+            "每个钱包每 <b>{interval} 秒</b>查一次（现在 {now} 秒），"
+            "成交查询约 {rate} 次/秒；"
+            "等到下一次查询的平均时间 {wait_now} 秒 → {wait_new} 秒。"
+        ),
+        "speedtest_rec_keep": (
+            "当前设置与实测相符：每个钱包每 {interval} 秒查一次（平均等待 {wait} 秒）。"
+        ),
+        "speedtest_rec_basis_floor": (
+            "• 最小间隔：约为成交查询往返耗时（{rtt}）的 2 倍，再快收益很小。"
+        ),
+        "speedtest_rec_basis_budget": (
+            "• 预算：取压测验证过的 {clean} 次/秒的一半，"
+            "其余留给持仓、市场、命令和余量。"
+        ),
+        "speedtest_rec_budget_bound": (
+            "• 该间隔由预算决定（{wallets} 个钱包 ÷ {budget} 次/秒），"
+            "而不是最小间隔。"
+        ),
+        "speedtest_rec_budget_more": (
+            "要提高预算，需先用压测证明更高的速率可行："
+            "/speedtest full &lt;最高次/秒&gt;。"
+        ),
+        "speedtest_hint_429": (
+            "• 正常轮询中出现过 429：建议跑一次限额压测，确认 API 实际允许多少。"
+        ),
+        "speedtest_hint_lag": (
+            "• “链上成交 → API 可查”（{lag}）是 API 自身的索引延迟，"
+            "占大头，机器人这边无法缩短。"
+        ),
+        "speedtest_hint_positions": (
+            "• 成交后卡片要等持仓接口 {wait}（上限 {limit} 秒）。"
+            "调小 FILL_POSITIONS_WAIT_S 可以更快发出，但会更常缺少持仓行。"
+        ),
+        "speedtest_hint_positions_queue": (
+            "• {wallets} 个钱包中有 {waiting} 个在排队等定时持仓刷新："
+            "到期的刷新超过了 POSITIONS_BUDGET_RPS={budget} 次/秒。"
+            "成交提醒不受影响，但持仓、价格提醒和结算检查会变慢。"
+            "提高预算（先做限额压测）或调大 POSITIONS_POLL_INTERVAL_S 可缓解。"
+        ),
+        "speedtest_hint_api_far": (
+            "• API 往返要 {ms} ms：服务器离 API 较远，"
+            "换到更近的机房比调任何参数都有效。"
+        ),
+        "speedtest_hint_tg_far": (
+            "• Telegram 往返要 {ms} ms。Bot API 服务器在欧洲（阿姆斯特丹），"
+            "离它近的服务器推送更快。"
+        ),
+        "speedtest_hint_concurrency": (
+            "• POLL_CONCURRENCY={value} 在当前往返耗时下大约只能支撑 "
+            "{rate} 次/秒的成交查询，建议调大。"
+        ),
+        "speedtest_note": (
+            "<i>/speedtest full [最高次/秒] 含限额压测 · "
+            "/speedtest set &lt;秒&gt; [预算] 手动设置 · /speedtest reset 恢复</i>"
+        ),
+        "speedtest_applied": (
+            "✅ 已应用：最小间隔 {floor} 秒，成交查询预算 {budget} 次/秒。"
+            "1 秒内生效，重启后保留。"
+        ),
+        "speedtest_reset_done": (
+            "↩️ 已恢复环境变量的设置：最小间隔 {floor} 秒，"
+            "成交查询预算 {budget} 次/秒。"
+        ),
+        "speedtest_usage": (
+            "用法：\n"
+            "/speedtest — 测速报告\n"
+            "/speedtest full [最高次/秒] — 含限额压测\n"
+            "/speedtest set <秒 0.2-60> [预算 1-2000 次/秒] — 手动设置\n"
+            "/speedtest reset — 恢复环境变量的设置"
+        ),
+        "btn_speedtest_ramp": "🚦 运行限额压测",
+        "btn_speedtest_apply": "✅ 应用 {floor} 秒 / {budget} 次/秒",
+        "btn_speedtest_reset": "↩️ 恢复环境变量的设置",
         "btn_wl_add": "➕ 添加",
         "btn_wl_back": "⬅ 返回",
         "wl_add_prompt": "回复要开通白名单的 chat id（一个整数）。",
@@ -1781,6 +2107,15 @@ def init_db():
             )
             """
         )
+        # Bot-wide settings changed from Telegram (see set_poll_tuning).
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS bot_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )
+            """
+        )
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS alerts (
@@ -2065,6 +2400,73 @@ def db_clear_chat_paused(chat_id: int) -> None:
         conn.execute("DELETE FROM chat_paused WHERE chat_id=?", (int(chat_id),))
 
 
+# --- bot-wide settings ------------------------------------------------------
+
+
+def db_load_settings() -> dict[str, str]:
+    with db_lock, db_conn() as conn:
+        try:
+            return {
+                str(k): str(v)
+                for k, v in conn.execute("SELECT key, value FROM bot_settings")
+            }
+        except sqlite3.OperationalError:
+            return {}
+
+
+def db_save_settings(values: dict[str, str | None]) -> None:
+    """Store bot-wide settings; a ``None`` value removes the key."""
+    with db_lock, db_conn() as conn:
+        for key, value in values.items():
+            if value is None:
+                conn.execute("DELETE FROM bot_settings WHERE key=?", (key,))
+            else:
+                conn.execute(
+                    "INSERT OR REPLACE INTO bot_settings(key, value) VALUES(?, ?)",
+                    (key, str(value)),
+                )
+
+
+def load_poll_tuning() -> None:
+    """Apply the cadence stored by /speedtest, if any."""
+    stored = db_load_settings()
+
+    def _num(key: str) -> float | None:
+        try:
+            value = float(stored[key])
+        except (KeyError, ValueError):
+            return None
+        return value if value > 0 else None
+
+    interval_min, budget_rps = _num("poll_interval_min"), _num("poll_budget_rps")
+    if interval_min is None and budget_rps is None:
+        return
+    set_poll_tuning(interval_min, budget_rps)
+    logger.info(
+        "Cadence tuned from Telegram: at least %gs between polls of a wallet, "
+        "budget %g req/s (environment: %gs, %g req/s)",
+        POLL_INTERVAL_MIN,
+        POLL_BUDGET_RPS,
+        *_POLL_TUNING_ENV,
+    )
+
+
+def save_poll_tuning(interval_min: float | None, budget_rps: float | None) -> None:
+    """Set the cadence and remember it across restarts (``None`` = back to
+    the environment's value)."""
+    set_poll_tuning(interval_min, budget_rps)
+    # The admin's decision also ends a 429 hold, so that it takes effect now
+    # and not minutes later. If the API still objects, the next 429 starts a
+    # new hold.
+    _fast_hold.update(until=0.0, length=POLL_FAST_COOLDOWN_S)
+    db_save_settings(
+        {
+            "poll_interval_min": None if interval_min is None else f"{POLL_INTERVAL_MIN:g}",
+            "poll_budget_rps": None if budget_rps is None else f"{POLL_BUDGET_RPS:g}",
+        }
+    )
+
+
 # --- alerts + events persistence -----------------------------------------
 
 
@@ -2155,6 +2557,7 @@ def delete_alert(chat_id: int, alert_id: int) -> bool:
 
 def load_state():
     loaded_at = time.time()
+    load_poll_tuning()
     whitelisted_chats.clear()
     whitelisted_chats.update(db_load_whitelist())
     with db_lock, db_conn() as conn:
@@ -2303,6 +2706,12 @@ class RateLimited:
     retry_after_s: float | None = None
 
 
+# /speedtest's quota test. While it runs the address loops sit out
+# (``hold_until``, monotonic) so that it measures the API and not itself plus
+# the polling, and the 429s it provokes on purpose are not taken as a verdict
+# on the bot's own cadence (``guard_until``, wall clock).
+_probe: dict = {"hold_until": 0.0, "guard_until": 0.0}
+
 # The fast cadence's hold (see POLL_INTERVAL): ``until`` is the wall-clock
 # time polling may speed up again, ``length`` the current hold in seconds.
 _fast_hold: dict = {"until": 0.0, "length": POLL_FAST_COOLDOWN_S}
@@ -2310,6 +2719,8 @@ _fast_hold: dict = {"until": 0.0, "length": POLL_FAST_COOLDOWN_S}
 
 def _note_429(now: float) -> None:
     """An HTTP 429 from the API puts the fast cadence on hold."""
+    if now < _probe["guard_until"]:
+        return
     hold = _fast_hold
     if now >= hold["until"]:
         # Polling was at full speed when this one came in. Shortly after the
@@ -2322,14 +2733,53 @@ def _note_429(now: float) -> None:
     hold["until"] = now + hold["length"]
 
 
-def _record_api(endpoint: str, label: str) -> None:
-    """Append a (timestamp, label) entry to the rolling api_stats deque."""
+def _record_api(endpoint: str, label: str, started: float | None = None) -> None:
+    """Count one API response in the rolling api_stats; ``started`` (the
+    monotonic time the request was sent) also records its latency."""
     now = time.time()
     if label == "429":
         _note_429(now)
     bucket = api_stats.get(endpoint)
     if bucket is not None:
-        bucket.append((now, label))
+        minute = int(now // 60)
+        if not bucket or bucket[-1][0] != minute:
+            bucket.append([minute, {}])
+        counts = bucket[-1][1]
+        counts[label] = counts.get(label, 0) + 1
+    if started is not None and label == "ok":
+        samples = api_latency.get(endpoint)
+        if samples is not None:
+            samples.append((now, (time.monotonic() - started) * 1000.0))
+
+
+def api_counts(endpoint: str, window_s: float, now: float | None = None) -> dict:
+    """Responses per label for ``endpoint`` over the last ``window_s``
+    seconds (to the minute)."""
+    now = time.time() if now is None else now
+    first_minute = int((now - window_s) // 60)
+    out: dict[str, int] = {}
+    for minute, counts in api_stats.get(endpoint) or ():
+        if minute >= first_minute:
+            for label, n in counts.items():
+                out[label] = out.get(label, 0) + n
+    return out
+
+
+def api_request_rate(now: float | None = None) -> float:
+    """Requests per second sent to the API over the last full minute (the
+    current one when it is the only one with traffic)."""
+    now = time.time() if now is None else now
+    minute = int(now // 60)
+    last_full = current = 0
+    for bucket in api_stats.values():
+        for m, counts in bucket:
+            if m == minute - 1:
+                last_full += sum(counts.values())
+            elif m == minute:
+                current += sum(counts.values())
+    if last_full:
+        return last_full / 60.0
+    return current / max(1.0, now - minute * 60)
 
 
 def poll_fast_hold_s(now: float | None = None) -> float:
@@ -2341,29 +2791,112 @@ def poll_fast_hold_s(now: float | None = None) -> float:
 def poll_interval_for(addresses: int, now: float | None = None) -> float:
     """Seconds between two fill polls of the same address for a fleet of
     ``addresses`` unique wallets (see POLL_INTERVAL_MIN / POLL_BUDGET_RPS)."""
-    floor = POLL_INTERVAL if poll_fast_hold_s(now) > 0 else POLL_INTERVAL_MIN
+    floor = POLL_INTERVAL_MIN
+    if poll_fast_hold_s(now) > 0:
+        floor = max(floor, POLL_INTERVAL)
     return max(floor, addresses / POLL_BUDGET_RPS)
 
 
 # Token bucket behind POSITIONS_BUDGET_RPS: [tokens, monotonic time of the
 # last refill].
 _positions_bucket: list[float] = [0.0, float("-inf")]
+# The line for scheduled refreshes. An address that was turned away stays in
+# it until its refresh starts: address -> (when it was first turned away,
+# when it is expected to ask again), and the same pairs, the other way round,
+# in the order in which they are expected. (Monotonic times. The poll
+# supervisor drops addresses that are no longer watched.)
+_positions_waiting: dict[str, tuple[float, float]] = {}
+_positions_expected: list[tuple[float, float]] = []
 
 
-def _positions_slot() -> bool:
-    """Take the token for one scheduled /v1/positions refresh, if there is
-    one. A refresh that gets none stays due and asks again on the wallet's
-    next poll."""
+def _positions_refill(full: float) -> float:
+    """Bring the token bucket up to date and return what it holds."""
     now = time.monotonic()
-    rate = POSITIONS_BUDGET_RPS
     bucket = _positions_bucket
-    tokens = min(max(8.0, rate / 4), bucket[0] + (now - bucket[1]) * rate)
+    bucket[0] = min(full, bucket[0] + (now - bucket[1]) * POSITIONS_BUDGET_RPS)
     bucket[1] = now
-    if tokens < 1.0:
-        bucket[0] = tokens
+    return bucket[0]
+
+
+def _positions_leave(addr_key: str) -> float | None:
+    """Take the address out of the line (its refresh is on its way, or it is
+    not watched any more). Returns when it was first turned away — None if it
+    was not in line."""
+    entry = _positions_waiting.pop(addr_key, None)
+    if entry is None:
+        return None
+    since, again = entry
+    expected = _positions_expected
+    place = bisect.bisect_left(expected, (again, since))
+    if place < len(expected) and expected[place] == (again, since):
+        del expected[place]
+    return since
+
+
+def _positions_slot(
+    addr_key: str, running: int = 0, again_in: float | None = None
+) -> bool:
+    """May the scheduled /v1/positions refresh of this address start now?
+    (``running``: scheduled and triggered refreshes in flight; ``again_in``:
+    seconds until the address's next poll, one poll interval if not given.)
+    One that may not stays due and asks again on that next poll.
+
+    Whoever has waited longer goes first. Every address asks at its own
+    fixed place in each turn of the poll clock, so on a plain first come,
+    first served basis the same early ones would take every token whenever
+    there are fewer tokens than askers, and the rest would never be
+    refreshed. So an address leaves in the bucket what the addresses need
+    that have been waiting longer than itself and are about to ask — "about
+    to" being the time in which the bucket refills its lower half, which is
+    as much as is ever held back: the tokens of those who ask later are yet
+    to come. It leaves them as many of the requests allowed in flight, too.
+    """
+    rate = POSITIONS_BUDGET_RPS
+    full = max(8.0, rate / 4)
+    tokens = _positions_refill(full)
+    now = _positions_bucket[1]
+    reserve = full / 2
+    window = reserve / rate
+    since = _positions_leave(addr_key)
+    expected = _positions_expected
+    ahead = 0
+    for place in range(bisect.bisect_left(expected, (now - window,)), len(expected)):
+        again, waiting_since = expected[place]
+        if again > now + window or ahead >= reserve:
+            break
+        if since is None or waiting_since < since:
+            ahead += 1
+    if (
+        tokens < 1.0 + min(ahead, reserve)
+        or running >= POSITIONS_RUNNING_MAX - min(ahead, POSITIONS_RUNNING_MAX // 4)
+    ):
+        entry = (
+            now if since is None else since,
+            now + (again_in or poll_state["interval"]),
+        )
+        _positions_waiting[addr_key] = entry
+        bisect.insort(expected, entry[::-1])
         return False
-    bucket[0] = tokens - 1.0
+    _positions_bucket[0] = tokens - 1.0
     return True
+
+
+def positions_in_line() -> int:
+    """Addresses whose scheduled /v1/positions refresh is waiting for the
+    budget right now (those that have not asked for a while — a wallet in a
+    429 backoff — are not counted)."""
+    horizon = time.monotonic() - 3 * poll_state["interval"]
+    return sum(1 for _since, again in _positions_waiting.values() if again > horizon)
+
+
+def _positions_charge(requests: float = 1.0) -> None:
+    """Count /v1/positions requests that did not wait for a token (the
+    refresh a new fill triggers, the further pages of a large wallet). The
+    scheduled refreshes make room for them — for at most five seconds' worth,
+    so that a burst of fills cannot put them off for long."""
+    rate = POSITIONS_BUDGET_RPS
+    tokens = _positions_refill(max(8.0, rate / 4))
+    _positions_bucket[0] = max(tokens - requests, -5.0 * rate)
 
 
 # What the poll loop is doing right now (shown by /settings and /apistatus):
@@ -2540,7 +3073,7 @@ def _parse_retry_after(value: str | None) -> float | None:
 
 
 async def fetch_positions(
-    session: aiohttp.ClientSession, address: str
+    session: aiohttp.ClientSession, address: str, budgeted: bool = False
 ) -> list[dict] | RateLimited | None:
     """Return the wallet's full positions list, ``RateLimited`` on 429, or
     ``None`` on other errors.
@@ -2556,6 +3089,9 @@ async def fetch_positions(
     endpoint that ignores ``after`` (and replays page one) terminates after a
     single extra request instead of spinning. A failure mid-pagination returns
     whatever was collected so far rather than discarding a good first page.
+
+    ``budgeted`` (the poll loop's refreshes) counts every page after the
+    first against POSITIONS_BUDGET_RPS; the first is the caller's business.
     """
     base_url = f"{PREDICT_API}/v1/positions/{address}"
     collected: list[dict] = []
@@ -2567,6 +3103,9 @@ async def fetch_positions(
             params = {"first": str(POSITIONS_FETCH_LIMIT)}
             if cursor:
                 params["after"] = cursor
+                if budgeted:
+                    _positions_charge()
+            started = time.monotonic()
             async with session.get(
                 base_url,
                 params=params,
@@ -2575,7 +3114,7 @@ async def fetch_positions(
             ) as resp:
                 _note_rate_limit_headers(resp.headers)
                 if resp.status == 200:
-                    _record_api("positions", "ok")
+                    _record_api("positions", "ok", started)
                     data = await resp.json()
                     if not data.get("success"):
                         break
@@ -2751,6 +3290,7 @@ async def _refresh_market(session: aiohttp.ClientSession, key: str) -> dict:
     retry_after: float | None = None
     try:
         async with _market_fetch_sem:
+            started = time.monotonic()
             async with session.get(
                 url,
                 headers=_headers(),
@@ -2758,7 +3298,7 @@ async def _refresh_market(session: aiohttp.ClientSession, key: str) -> dict:
             ) as resp:
                 _note_rate_limit_headers(resp.headers)
                 if resp.status == 200:
-                    _record_api("markets", "ok")
+                    _record_api("markets", "ok", started)
                     data = await resp.json()
                     if data.get("success"):
                         payload = data.get("data", {}) or {}
@@ -2895,6 +3435,7 @@ async def fetch_order_matches(
         "signerAddress": address,
         "first": str(first),
     }
+    started = time.monotonic()
     try:
         async with session.get(
             url,
@@ -2904,7 +3445,7 @@ async def fetch_order_matches(
         ) as resp:
             _note_rate_limit_headers(resp.headers)
             if resp.status == 200:
-                _record_api("matches", "ok")
+                _record_api("matches", "ok", started)
                 data = await resp.json()
                 return data.get("data", []) if data.get("success") else []
 
@@ -2963,27 +3504,37 @@ async def _fetch_with_retry(fn, *args, on_retry=None, **kwargs):
 
 
 async def _speedtest_probe(
-    session: aiohttp.ClientSession, address: str
+    session: aiohttp.ClientSession,
+    address: str,
+    endpoint: str = "matches",
+    timeout_s: float = 12.0,
 ) -> tuple[str, float, float | None]:
-    """Fire a single /orders/matches call for the speedtest probe.
+    """Fire one request for /speedtest — the fills request polling sends, or
+    with ``endpoint="positions"`` the positions one.
 
     Returns ``(label, latency_ms, retry_after_s)`` where label is one of
-    ``"ok"``, ``"429"``, or ``"err"``. Deliberately bypasses ``_record_api``
-    so synthetic load doesn't pollute the regular /apistatus counters.
+    ``"ok"``, ``"429"``, or ``"err"`` and the latency is the time to the
+    response headers (as in ``api_latency``). Deliberately bypasses
+    ``_record_api`` so synthetic load doesn't pollute the regular /apistatus
+    counters.
     """
-    url = f"{PREDICT_API}/v1/orders/matches"
-    params = {"signerAddress": address, "first": "20"}
+    if endpoint == "positions":
+        url = f"{PREDICT_API}/v1/positions/{address}"
+        params = {"first": str(POSITIONS_FETCH_LIMIT)}
+    else:
+        url = f"{PREDICT_API}/v1/orders/matches"
+        params = {"signerAddress": address, "first": "20"}
     started = time.monotonic()
     try:
         async with session.get(
             url,
             params=params,
             headers=_headers(),
-            timeout=aiohttp.ClientTimeout(total=12),
+            timeout=aiohttp.ClientTimeout(total=timeout_s),
         ) as resp:
             elapsed_ms = (time.monotonic() - started) * 1000.0
             if resp.status == 200:
-                # Drain the body so connection reuse doesn't skew the next probe.
+                # Drain the body so the connection can be reused.
                 await resp.read()
                 return ("ok", elapsed_ms, None)
             if resp.status == 429:
@@ -5669,11 +6220,8 @@ async def cmd_apistatus(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     lines = [f"API stats (last {window_s // 60} min, rolling)"]
     for endpoint in ("positions", "matches", "markets"):
-        bucket = api_stats.get(endpoint) or ()
         counts = {lbl: 0 for lbl in labels}
-        for ts, lbl in bucket:
-            if now - ts <= window_s:
-                counts[lbl] = counts.get(lbl, 0) + 1
+        counts.update(api_counts(endpoint, window_s, now))
         lines.append(
             f"{endpoint:<9} {counts['ok']} ok · {counts['429']} rate-limited · "
             f"{counts['5xx']} 5xx · {counts['timeout']} timeout · {counts['other']} other"
@@ -5718,7 +6266,8 @@ async def cmd_apistatus(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     watched_addrs = len(_addr_positions)
     lines.append(
         f"Positions cache: {watched_addrs} wallets "
-        f"({len(_positions_inflight)} refreshing) · markets cached: {len(market_cache)}"
+        f"({len(_positions_inflight)} refreshing, {positions_in_line()} in line "
+        f"for the {POSITIONS_BUDGET_RPS:g}/s budget) · markets cached: {len(market_cache)}"
     )
     held = sum(1 for until, _fails in _market_retry.values() if until > now)
     if held or _market_inflight:
@@ -5757,17 +6306,55 @@ async def cmd_apistatus(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"<pre>{body}</pre>", parse_mode="HTML")
 
 
-# Ramp schedule for /speedtest: each entry is (sleep-after-response-ms,
-# requests-at-this-level). Sequential probes — interval is the sleep
-# *between* responses, so 0ms means "fire next as soon as previous
-# returned" (effective rate then bottlenecks on RTT, which the report
-# surfaces explicitly).
-_SPEEDTEST_LEVELS: tuple[int, ...] = (2000, 1000, 500, 200, 100, 50, 20, 0)
-_SPEEDTEST_PER_LEVEL = 5
-_SPEEDTEST_TOTAL_BUDGET = 40
-# Stop a level early if 3 consecutive 429s come back — keeps total
-# requests within budget when the API is clearly saturated.
-_SPEEDTEST_LEVEL_ABORT = 3
+# ---- /speedtest ------------------------------------------------------------
+#
+# What decides how soon an alert arrives, and which part the bot controls:
+#   on-chain -> visible in the API   the API's indexing delay (nothing to tune)
+#   visible  -> seen by the bot      the poll cadence + one API round trip
+#   seen     -> card ready           the post-fill /v1/positions refresh
+#   ready    -> delivered            Telegram
+# /speedtest reports each of them from the bot's own traffic, measures the
+# round trips, can step the request rate up to find where the API starts to
+# answer 429, and works out the cadence that fits (one tap applies it).
+
+# Quota test: request rates tried for one second each, lowest first, until
+# the first 429. By default it stops at the 240 req/s an API key allows;
+# "/speedtest full N" goes on to N.
+SPEEDTEST_RAMP_LEVELS: tuple[int, ...] = (30, 60, 120, 180, 210, 240)
+SPEEDTEST_RAMP_LIMIT = 600
+# Polling stops this long before the first rate, for the requests already on
+# their way to come back.
+SPEEDTEST_SETTLE_S = 1.0
+# After a 429 the test asks once a second, for at most this long, until the
+# API answers again. With a per-second quota that is the first try; if it
+# takes longer the quota is counted over a longer window, and a rate that
+# was clean for one second says nothing about what can be kept up.
+SPEEDTEST_RECOVERY_S = 12.0
+# Requests measured on the spot when there is no live traffic to read the
+# round trips from, and getMe round trips to Telegram.
+SPEEDTEST_RTT_PROBES = 6
+SPEEDTEST_TG_PROBES = 5
+SPEEDTEST_RTT_WINDOW_S = 600.0
+# Share of the request rate the quota test proved clean that fill polling
+# may plan with. Scheduled positions refreshes take half as much again
+# (POSITIONS_BUDGET_RPS); the rest is headroom for markets, commands and
+# jitter.
+SPEEDTEST_BUDGET_SHARE = 0.5
+# Minimum poll intervals on offer. The fastest one that is at least twice a
+# typical fills round trip is recommended: below that the wait for the next
+# poll is already the smaller part, and every halving doubles the requests.
+SPEEDTEST_FLOORS: tuple[float, ...] = (0.25, 0.5, 1.0, 2.0)
+# An alert's "visible in the API" time is taken as the middle between the
+# poll that did not see the fill yet and the one that did — when those two
+# are no further apart than this.
+ALERT_TRACE_GAP_S = 5.0
+ALERT_TRACE_WINDOW_S = 24 * 3600.0
+# A fill first seen later than this after it happened is not a latency
+# sample: an old fill the API listed again, or one from before a long outage.
+ALERT_TRACE_STALE_S = 600.0
+_speedtest_lock = asyncio.Lock()
+# The last measurement, so the report can be redrawn after a button tap.
+_speedtest_last: dict = {}
 
 
 def _percentile(values: list[float], pct: float) -> float | None:
@@ -5787,141 +6374,687 @@ def _percentile(values: list[float], pct: float) -> float | None:
     return qs[idx]
 
 
+def _fmt_dur(seconds: float | None) -> str:
+    """Compact duration for the /speedtest tables."""
+    if seconds is None:
+        return "-"
+    if seconds < 0.9995:
+        return f"{seconds * 1000:.0f}ms"
+    if seconds < 99.95:
+        return f"{seconds:.1f}s"
+    return f"{seconds:.0f}s"
+
+
+def _fmt_ms(ms: float | None) -> str:
+    return _fmt_dur(None if ms is None else ms / 1000.0)
+
+
+def _latency_window(endpoint: str, window_s: float, now: float) -> list[float]:
+    """Latencies (ms) of the endpoint's successful requests in the window."""
+    return [ms for ts, ms in api_latency.get(endpoint) or () if now - ts <= window_s]
+
+
+def alert_trace_stats(now: float | None = None) -> dict:
+    """Split the delay of the recent fill alerts into its stages (seconds)."""
+    now = time.time() if now is None else now
+    stages: dict[str, list[float]] = {
+        "chain_api": [],
+        "api_seen": [],
+        "chain_seen": [],
+        "seen_queued": [],
+        "queued_sent": [],
+        "total": [],
+    }
+    count = carded = no_holdings = 0
+    for tr in alert_traces:
+        if now - tr["seen"] > ALERT_TRACE_WINDOW_S:
+            continue
+        if tr["seen"] - tr["exec"] > ALERT_TRACE_STALE_S:
+            continue
+        count += 1
+        stages["chain_seen"].append(max(0.0, tr["seen"] - tr["exec"]))
+        prev = tr["prev"]
+        if prev is not None and tr["sent"] - prev <= ALERT_TRACE_GAP_S:
+            visible = min(max((prev + tr["sent"]) / 2, tr["exec"]), tr["seen"])
+            stages["chain_api"].append(visible - tr["exec"])
+            stages["api_seen"].append(tr["seen"] - visible)
+        if tr["queued"] is None:
+            continue
+        carded += 1
+        if not tr["holdings"]:
+            no_holdings += 1
+        stages["seen_queued"].append(max(0.0, tr["queued"] - tr["seen"]))
+        if tr["delivered"] is not None:
+            stages["queued_sent"].append(max(0.0, tr["delivered"] - tr["queued"]))
+            stages["total"].append(max(0.0, tr["delivered"] - tr["exec"]))
+    return {
+        "count": count,
+        "carded": carded,
+        "no_holdings": no_holdings,
+        "stages": stages,
+    }
+
+
+def _speedtest_levels(top: int | None = None) -> tuple[int, ...]:
+    """The quota test's request rates, up to ``top`` req/s when given."""
+    base = SPEEDTEST_RAMP_LEVELS
+    if not top:
+        return base
+    top = max(base[0], min(int(top), SPEEDTEST_RAMP_LIMIT))
+    levels = [rate for rate in base if rate <= top]
+    rate = base[-1] + 60
+    while rate < top:
+        levels.append(rate)
+        rate += 60
+    if levels[-1] != top:
+        levels.append(top)
+    return tuple(levels)
+
+
+def _speedtest_ramp_seconds(levels: tuple[int, ...]) -> int:
+    """Roughly how long a quota test over ``levels`` keeps polling paused."""
+    return round(SPEEDTEST_SETTLE_S + len(levels) * 1.5 + 1.0)
+
+
+def _speedtest_addresses() -> list[str]:
+    """The wallets the probes ask about: the watched ones, like polling."""
+    by_key: dict[str, str] = {}
+    for wallets in watched.values():
+        for w in wallets.values():
+            by_key.setdefault(w.address.lower(), w.address)
+    return sorted(by_key.values()) or [SPEEDTEST_ADDRESS]
+
+
+async def _speedtest_ramp(addresses: list[str], levels: tuple[int, ...]) -> dict:
+    """One second of requests at each rate, lowest first, until the first
+    429. Polling sits the test out (see ``_probe``), so the rates are what
+    the API gets from this bot and no wallet backs off because of it."""
+    # Its own connections, as many as a rate needs: the pools of the poll
+    # loop and of the commands are sized for their own traffic and would cap
+    # the higher rates. (A request that opens a new connection also pays for
+    # the handshake, which shows in the latency columns.)
+    session = aiohttp.ClientSession(
+        connector=aiohttp.TCPConnector(limit=0, ttl_dns_cache=300)
+    )
+    rows: list[dict] = []
+    retry_after = 0.0
+    recovered: float | None = None
+
+    def _hold(seconds: float) -> None:
+        _probe["hold_until"] = time.monotonic() + seconds
+        _probe["guard_until"] = time.time() + seconds + 2.0
+
+    try:
+        _hold(15.0)
+        await asyncio.sleep(SPEEDTEST_SETTLE_S)
+        for rate in levels:
+            _hold(15.0)
+
+            async def _one(i: int, rate: int = rate):
+                await asyncio.sleep(i / rate)
+                return await _speedtest_probe(
+                    session, addresses[i % len(addresses)], timeout_s=8.0
+                )
+
+            results = await asyncio.gather(*(_one(i) for i in range(rate)))
+            row = {"rate": rate, "ok": 0, "n429": 0, "err": 0}
+            latencies: list[float] = []
+            for label, latency_ms, retry in results:
+                if label == "ok":
+                    row["ok"] += 1
+                    latencies.append(latency_ms)
+                elif label == "429":
+                    row["n429"] += 1
+                    retry_after = max(retry_after, retry or 0.0)
+                else:
+                    row["err"] += 1
+            row["p50"] = _percentile(latencies, 0.5)
+            row["p95"] = _percentile(latencies, 0.95)
+            row["bad"] = row["err"] > rate * 0.3
+            rows.append(row)
+            if row["n429"] or row["bad"]:
+                break
+            await asyncio.sleep(0.3)
+        if rows and rows[-1]["n429"]:
+            since = time.monotonic()
+            while time.monotonic() - since < SPEEDTEST_RECOVERY_S:
+                await asyncio.sleep(1.0)
+                _hold(15.0)
+                label, _latency_ms, retry = await _speedtest_probe(
+                    session, addresses[0], timeout_s=8.0
+                )
+                if label == "ok":
+                    recovered = time.monotonic() - since
+                    break
+                if label == "429":
+                    retry_after = max(retry_after, retry or 0.0)
+    finally:
+        # Polling resumes, whatever happened. (If the API is still refusing
+        # requests by then, that is no longer an artefact of the test and is
+        # handled like any other 429.)
+        _hold(0.5)
+        await session.close()
+    last = rows[-1] if rows else None
+    clean = [row["rate"] for row in rows if not row["n429"] and not row["bad"]]
+    return {
+        "rows": rows,
+        "clean": max(clean) if clean else None,
+        "hit": last["rate"] if last and last["n429"] else None,
+        "failed": last["rate"] if last and last["bad"] and not last["n429"] else None,
+        "recovered": recovered,
+        "retry_after": retry_after,
+    }
+
+
+async def _speedtest_measure(bot, ramp_levels: tuple[int, ...] | None = None) -> dict:
+    """Take the measurements of one /speedtest run."""
+    now = time.time()
+    addresses = _speedtest_addresses()
+    snap: dict = {"at": now, "probe": {}, "tg_ms": [], "ramp": None}
+    # API round trips: read from the bot's own polling when there is some,
+    # measured on the spot otherwise.
+    session = await get_http_session()
+    warm = False
+    for endpoint in ("matches", "positions"):
+        if len(_latency_window(endpoint, SPEEDTEST_RTT_WINDOW_S, now)) >= SPEEDTEST_RTT_PROBES:
+            continue
+        if not warm:
+            # Not measured: it may have to open the connection first.
+            await _speedtest_probe(session, addresses[0])
+            warm = True
+        samples: list[float] = []
+        for i in range(SPEEDTEST_RTT_PROBES):
+            label, latency_ms, _retry = await _speedtest_probe(
+                session, addresses[i % len(addresses)], endpoint
+            )
+            if label == "ok":
+                samples.append(latency_ms)
+            elif label == "429":
+                break
+        snap["probe"][endpoint] = samples
+    for _ in range(SPEEDTEST_TG_PROBES):
+        started = time.monotonic()
+        try:
+            await bot.get_me()
+        except TelegramError:
+            continue
+        snap["tg_ms"].append((time.monotonic() - started) * 1000.0)
+    if ramp_levels:
+        snap["ramp"] = await _speedtest_ramp(addresses, ramp_levels)
+    return snap
+
+
+def _speedtest_recommend(
+    rtt_p50_ms: float | None, clean_rps: float | None
+) -> tuple[float, float]:
+    """(minimum poll interval, fills budget in req/s) that fit what was
+    measured. Without a quota test the budget stays as it is; without a
+    round-trip figure so does the interval. The interval is only ever
+    recommended downwards: a slow round trip makes polls skip turns, which
+    costs nothing, while a longer interval would make every alert later."""
+    budget = POLL_BUDGET_RPS
+    if clean_rps:
+        budget = max(5.0, math.floor(clean_rps * SPEEDTEST_BUDGET_SHARE / 5) * 5.0)
+        budget = min(budget, POLL_BUDGET_RPS_LIMITS[1])
+    floor = POLL_INTERVAL_MIN
+    if rtt_p50_ms is not None:
+        need_s = 2 * rtt_p50_ms / 1000.0
+        step = next((f for f in SPEEDTEST_FLOORS if f >= need_s), SPEEDTEST_FLOORS[-1])
+        floor = min(floor, step)
+    return floor, budget
+
+
+def _speedtest_report(chat_id: int, snap: dict, notice: str = ""):
+    """Render a measurement as (text, keyboard)."""
+    now = time.time()
+    n_addr = poll_state["addresses"]
+    parts: list[str] = [t(chat_id, "speedtest_title")]
+    if notice:
+        parts.append(notice)
+
+    # --- polling right now --------------------------------------------------
+    cadence = t(
+        chat_id,
+        "speedtest_cadence",
+        wallets=n_addr,
+        interval=f"{poll_interval_for(n_addr, now):.3g}",
+        rate=f"{api_request_rate(now):.0f}",
+        floor=f"{POLL_INTERVAL_MIN:g}",
+        budget=f"{POLL_BUDGET_RPS:g}",
+    )
+    if not poll_tuning_is_default():
+        cadence += t(
+            chat_id,
+            "speedtest_cadence_tuned",
+            floor=f"{_POLL_TUNING_ENV[0]:g}",
+            budget=f"{_POLL_TUNING_ENV[1]:g}",
+        )
+    hold_s = poll_fast_hold_s(now)
+    if hold_s > 0:
+        cadence += t(
+            chat_id,
+            "speedtest_cadence_hold",
+            floor=f"{max(POLL_INTERVAL, POLL_INTERVAL_MIN):g}",
+            minutes=max(1, round(hold_s / 60)),
+        )
+    recent_429 = sum(api_counts(ep, 1800.0, now).get("429", 0) for ep in api_stats)
+    if recent_429:
+        cadence += t(chat_id, "speedtest_recent_429", count=recent_429)
+    if rate_limit_state.get("limit") and now - rate_limit_state.get("seen_at", 0.0) < 600:
+        cadence += t(
+            chat_id,
+            "speedtest_rl_headers",
+            limit=rate_limit_state["limit"],
+            remaining=rate_limit_state.get("remaining"),
+        )
+    parts.append(cadence)
+
+    # --- round trips --------------------------------------------------------
+    rtt: dict[str, tuple[float, float]] = {}
+    rows = [f"{'p50':>7} {'p95':>7} {'n':>6}"]
+    for endpoint in ("matches", "positions", "markets"):
+        samples = _latency_window(endpoint, SPEEDTEST_RTT_WINDOW_S, now)
+        mark = ""
+        if len(samples) < SPEEDTEST_RTT_PROBES and snap["probe"].get(endpoint):
+            samples, mark = snap["probe"][endpoint], " *"
+        if not samples:
+            continue
+        p50, p95 = _percentile(samples, 0.5), _percentile(samples, 0.95)
+        rtt[endpoint] = (p50, p95)
+        rows.append(
+            f"{_fmt_ms(p50):>7} {_fmt_ms(p95):>7} {len(samples):>6}  {endpoint}{mark}"
+        )
+    tg_p50 = _percentile(snap["tg_ms"], 0.5)
+    if tg_p50 is not None:
+        rows.append(
+            f"{_fmt_ms(tg_p50):>7} {_fmt_ms(max(snap['tg_ms'])):>7} "
+            f"{len(snap['tg_ms']):>6}  telegram *"
+        )
+    parts.append(
+        t(chat_id, "speedtest_rtt_title") + "\n<pre>" + "\n".join(rows) + "</pre>"
+    )
+
+    # --- where an alert's time goes ---------------------------------------
+    stats = alert_trace_stats(now)
+    stages = stats["stages"]
+    lag_p50 = wait_p50 = card_p50 = None
+    if stats["count"]:
+        split = len(stages["chain_api"]) >= max(3, stats["count"] // 2)
+        shown = (["chain_api", "api_seen"] if split else ["chain_seen"]) + [
+            "seen_queued",
+            "queued_sent",
+            "total",
+        ]
+        rows = [f"{'p50':>7} {'p90':>7}"]
+        for stage in shown:
+            values = stages[stage]
+            if not values:
+                continue
+            rows.append(
+                f"{_fmt_dur(_percentile(values, 0.5)):>7} "
+                f"{_fmt_dur(_percentile(values, 0.9)):>7}  "
+                f"{t(chat_id, 'speedtest_stage_' + stage)}"
+            )
+        if split:
+            lag_p50 = _percentile(stages["chain_api"], 0.5)
+            wait_p50 = _percentile(stages["api_seen"], 0.5)
+        card_p50 = _percentile(stages["seen_queued"], 0.5)
+        block = (
+            t(chat_id, "speedtest_pipe_title", count=stats["count"])
+            + "\n<pre>" + "\n".join(rows) + "</pre>"
+        )
+        if stats["no_holdings"]:
+            block += "\n" + t(
+                chat_id,
+                "speedtest_pipe_noholdings",
+                count=stats["no_holdings"],
+                total=stats["carded"],
+                wait=f"{FILL_POSITIONS_WAIT_S:g}",
+            )
+        parts.append(block)
+    else:
+        parts.append(t(chat_id, "speedtest_pipe_none"))
+
+    # --- request quota ------------------------------------------------------
+    ramp = snap.get("ramp")
+    clean_rps: float | None = None
+    if ramp and ramp["rows"]:
+        rows = [f"{'req/s':>5} {'ok':>4} {'429':>4} {'err':>4} {'p50':>7} {'p95':>7}"]
+        for row in ramp["rows"]:
+            rows.append(
+                f"{row['rate']:>5} {row['ok']:>4} {row['n429']:>4} {row['err']:>4} "
+                f"{_fmt_ms(row['p50']):>7} {_fmt_ms(row['p95']):>7}"
+            )
+        if ramp["hit"] is not None and ramp["recovered"] is None:
+            retry = ramp["retry_after"]
+            verdict = t(
+                chat_id,
+                "speedtest_ramp_stuck",
+                rate=ramp["hit"],
+                seconds=f"{SPEEDTEST_RECOVERY_S:g}",
+                retry=f" (Retry-After {retry:.0f}s)" if retry else "",
+            )
+        elif ramp["hit"] is not None and ramp["clean"] is not None:
+            clean_rps = ramp["clean"]
+            verdict = t(
+                chat_id,
+                "speedtest_ramp_hit",
+                rate=ramp["hit"],
+                clean=ramp["clean"],
+                recovered=_fmt_dur(ramp["recovered"]),
+            )
+        elif ramp["hit"] is not None:
+            # Refused at the lowest rate already: what did get through in
+            # that second is the best figure there is.
+            clean_rps = ramp["rows"][-1]["ok"] or None
+            verdict = t(
+                chat_id,
+                "speedtest_ramp_hit_first",
+                rate=ramp["hit"],
+                ok=ramp["rows"][-1]["ok"],
+                recovered=_fmt_dur(ramp["recovered"]),
+            )
+        elif ramp["failed"] is not None:
+            clean_rps = ramp["clean"]
+            verdict = t(chat_id, "speedtest_ramp_errors", rate=ramp["failed"])
+        else:
+            clean_rps = ramp["clean"]
+            verdict = t(chat_id, "speedtest_ramp_clean", rate=ramp["clean"])
+        parts.append(
+            t(chat_id, "speedtest_ramp_title")
+            + "\n<pre>" + "\n".join(rows) + "</pre>\n" + verdict
+        )
+    else:
+        parts.append(
+            t(
+                chat_id,
+                "speedtest_ramp_not_run",
+                top=SPEEDTEST_RAMP_LEVELS[-1],
+                seconds=_speedtest_ramp_seconds(SPEEDTEST_RAMP_LEVELS),
+            )
+        )
+
+    # --- recommendation -----------------------------------------------------
+    m_p50, m_p95 = rtt.get("matches", (None, None))
+    rec_floor, rec_budget = _speedtest_recommend(m_p50, clean_rps)
+    # What the settings plan for, leaving a 429 hold aside.
+    plan_now = max(POLL_INTERVAL_MIN, n_addr / POLL_BUDGET_RPS)
+    rec_interval = max(rec_floor, n_addr / rec_budget)
+    budget_changed = abs(rec_budget - POLL_BUDGET_RPS) > 1e-9
+    floor_changed = abs(rec_floor - POLL_INTERVAL_MIN) > 1e-9
+    changed = budget_changed or abs(rec_interval - plan_now) > 1e-9
+    rec_lines = [t(chat_id, "speedtest_rec_title")]
+    if m_p50 is None and not clean_rps:
+        rec_lines.append(t(chat_id, "speedtest_rec_no_data"))
+        changed = False
+    elif changed:
+        rec_lines.append(
+            t(
+                chat_id,
+                "speedtest_rec_change",
+                floor=f"{rec_floor:g}",
+                budget=f"{rec_budget:g}",
+                interval=f"{rec_interval:.3g}",
+                now=f"{plan_now:.3g}",
+                rate=f"{n_addr / rec_interval:.0f}",
+                wait_now=f"{plan_now / 2:.2g}",
+                wait_new=f"{rec_interval / 2:.2g}",
+            )
+        )
+        if floor_changed and m_p50 is not None:
+            rec_lines.append(t(chat_id, "speedtest_rec_basis_floor", rtt=_fmt_ms(m_p50)))
+        if budget_changed:
+            rec_lines.append(
+                t(chat_id, "speedtest_rec_basis_budget", clean=f"{clean_rps:g}")
+            )
+    else:
+        rec_lines.append(
+            t(
+                chat_id,
+                "speedtest_rec_keep",
+                interval=f"{plan_now:.3g}",
+                wait=f"{plan_now / 2:.2g}",
+            )
+        )
+    if n_addr and n_addr / rec_budget > rec_floor + 1e-9:
+        bound = t(
+            chat_id,
+            "speedtest_rec_budget_bound",
+            wallets=n_addr,
+            budget=f"{rec_budget:g}",
+        )
+        if not ramp or (ramp["hit"] is None and ramp["failed"] is None):
+            # No limit found (yet): a longer test could prove a higher rate.
+            bound += t(chat_id, "speedtest_rec_budget_more")
+        rec_lines.append(bound)
+    if recent_429 and not (ramp and ramp["rows"]):
+        rec_lines.append(t(chat_id, "speedtest_hint_429"))
+    if lag_p50 is not None and wait_p50 is not None and lag_p50 >= 2 * max(wait_p50, 0.05):
+        rec_lines.append(t(chat_id, "speedtest_hint_lag", lag=_fmt_dur(lag_p50)))
+    if card_p50 is not None and card_p50 >= 0.5:
+        rec_lines.append(
+            t(
+                chat_id,
+                "speedtest_hint_positions",
+                wait=_fmt_dur(card_p50),
+                limit=f"{FILL_POSITIONS_WAIT_S:g}",
+            )
+        )
+    in_line = positions_in_line()
+    if n_addr and in_line >= max(5, n_addr // 5):
+        rec_lines.append(
+            t(
+                chat_id,
+                "speedtest_hint_positions_queue",
+                waiting=in_line,
+                wallets=n_addr,
+                budget=f"{POSITIONS_BUDGET_RPS:g}",
+            )
+        )
+    if m_p50 is not None and m_p50 >= 250:
+        rec_lines.append(t(chat_id, "speedtest_hint_api_far", ms=f"{m_p50:.0f}"))
+    if tg_p50 is not None and tg_p50 >= 150:
+        rec_lines.append(t(chat_id, "speedtest_hint_tg_far", ms=f"{tg_p50:.0f}"))
+    if m_p95 is not None and n_addr:
+        # Fills requests in flight at the recommended cadence.
+        in_flight = (n_addr / rec_interval) * (m_p95 / 1000.0)
+        if POLL_CONCURRENCY < in_flight * 1.5:
+            rec_lines.append(
+                t(
+                    chat_id,
+                    "speedtest_hint_concurrency",
+                    value=POLL_CONCURRENCY,
+                    rate=f"{POLL_CONCURRENCY / (m_p95 / 1000.0):.0f}",
+                )
+            )
+    parts.append("\n".join(rec_lines))
+    parts.append(t(chat_id, "speedtest_note"))
+
+    buttons = []
+    if not (ramp and ramp["rows"]):
+        buttons.append(
+            [InlineKeyboardButton(t(chat_id, "btn_speedtest_ramp"), callback_data="st:ramp")]
+        )
+    if changed:
+        buttons.append(
+            [
+                InlineKeyboardButton(
+                    t(
+                        chat_id,
+                        "btn_speedtest_apply",
+                        floor=f"{rec_floor:g}",
+                        budget=f"{rec_budget:g}",
+                    ),
+                    callback_data=f"st:apply:{rec_floor:g}:{rec_budget:g}",
+                )
+            ]
+        )
+    if not poll_tuning_is_default():
+        buttons.append(
+            [InlineKeyboardButton(t(chat_id, "btn_speedtest_reset"), callback_data="st:reset")]
+        )
+    return "\n\n".join(parts), (InlineKeyboardMarkup(buttons) if buttons else None)
+
+
+def _speedtest_tuning_args(args: list[str]) -> tuple[float, float] | None:
+    """Parse "<seconds> [budget]" (/speedtest set, the apply button); None
+    when malformed or out of range."""
+    try:
+        floor = float(args[0])
+        budget = float(args[1]) if len(args) > 1 else POLL_BUDGET_RPS
+    except (IndexError, ValueError):
+        return None
+    lo, hi = POLL_INTERVAL_MIN_LIMITS
+    if not (lo <= floor <= hi):
+        return None
+    lo, hi = POLL_BUDGET_RPS_LIMITS
+    if not (lo <= budget <= hi):
+        return None
+    return floor, budget
+
+
 async def cmd_speedtest(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """Admin-only adaptive rate-limit probe against /v1/orders/matches.
+    """Admin-only: measure this deployment and say which cadence fits it.
 
-    Ramps the inter-request interval down across _SPEEDTEST_LEVELS, firing
-    _SPEEDTEST_PER_LEVEL sequential requests at each level (capped to a
-    _SPEEDTEST_TOTAL_BUDGET total). Reports per-level OK/429/err counts and
-    latency, plus the tightest interval that stayed clean and the first
-    interval where 429 appeared.
+    /speedtest                    report: round trips, where the time of
+                                  real alerts goes, recommendation
+    /speedtest full [max req/s]   the same plus the quota test
+    /speedtest set <s> [budget]   set the cadence by hand
+    /speedtest reset              back to the environment's settings
 
-    Bypasses _record_api so the synthetic load doesn't pollute /apistatus.
+    The probes bypass _record_api, so the synthetic load neither shows up in
+    /apistatus nor puts the fast cadence on hold.
     """
     chat_id = update.effective_chat.id
     if not is_admin(chat_id):
         await update.message.reply_text(t(chat_id, "admin_only"))
         return
+    args = [a.lower() for a in (ctx.args or [])]
+    mode = args[0] if args else ""
 
-    progress = await update.message.reply_text(
-        t(chat_id, "speedtest_running"), parse_mode="HTML"
-    )
+    if mode == "reset":
+        save_poll_tuning(None, None)
+        await update.message.reply_text(
+            t(
+                chat_id,
+                "speedtest_reset_done",
+                floor=f"{POLL_INTERVAL_MIN:g}",
+                budget=f"{POLL_BUDGET_RPS:g}",
+            )
+        )
+        return
+    if mode == "set":
+        tuning = _speedtest_tuning_args(args[1:])
+        if tuning is None:
+            await update.message.reply_text(t(chat_id, "speedtest_usage"))
+            return
+        save_poll_tuning(*tuning)
+        await update.message.reply_text(
+            t(
+                chat_id,
+                "speedtest_applied",
+                floor=f"{POLL_INTERVAL_MIN:g}",
+                budget=f"{POLL_BUDGET_RPS:g}",
+            )
+        )
+        return
+    ramp_levels = None
+    if mode in ("full", "ramp", "quota"):
+        top = int(args[1]) if len(args) > 1 and args[1].isdigit() else None
+        ramp_levels = _speedtest_levels(top)
+    elif mode:
+        await update.message.reply_text(t(chat_id, "speedtest_usage"))
+        return
 
-    test_address = SPEEDTEST_ADDRESS
-    started = time.monotonic()
-    total_sent = 0
-    last_retry_after: float | None = None
-    # Per-level rows: [(interval_ms, ok, n429, n_err, latencies, aborted_early)]
-    rows: list[tuple[int, int, int, int, list[float], bool]] = []
-
-    async with _shared_session() as session:
-        for interval_ms in _SPEEDTEST_LEVELS:
-            ok = 0
-            n429 = 0
-            n_err = 0
-            lats: list[float] = []
-            consec_429 = 0
-            aborted_early = False
-            for i in range(_SPEEDTEST_PER_LEVEL):
-                if total_sent >= _SPEEDTEST_TOTAL_BUDGET:
-                    aborted_early = True
-                    break
-                label, latency_ms, retry_after = await _speedtest_probe(
-                    session, test_address
-                )
-                total_sent += 1
-                if label == "ok":
-                    ok += 1
-                    lats.append(latency_ms)
-                    consec_429 = 0
-                elif label == "429":
-                    n429 += 1
-                    consec_429 += 1
-                    if retry_after is not None:
-                        last_retry_after = retry_after
-                    if consec_429 >= _SPEEDTEST_LEVEL_ABORT:
-                        aborted_early = True
-                        break
-                else:
-                    n_err += 1
-                    consec_429 = 0
-                if i < _SPEEDTEST_PER_LEVEL - 1 and interval_ms > 0:
-                    await asyncio.sleep(interval_ms / 1000.0)
-            rows.append((interval_ms, ok, n429, n_err, lats, aborted_early))
-            # Stop ramping if we already hit budget — the next levels would
-            # produce empty rows.
-            if total_sent >= _SPEEDTEST_TOTAL_BUDGET:
-                break
-
-    elapsed = time.monotonic() - started
-
-    # Build the monospace table. Header columns are ASCII so widths line
-    # up identically in en/zh.
-    header = f"{'interval':>8}  {'ok':>3} {'429':>3} {'err':>3}   latency(ms)"
-    sep = "─" * 44
-    table_lines = [header, sep]
-    first_429_interval: int | None = None
-    last_clean_interval: int | None = None
-    for interval_ms, ok, n429, n_err, lats, aborted_early in rows:
-        p50 = _percentile(lats, 0.5)
-        p95 = _percentile(lats, 0.95)
-        mx = max(lats) if lats else None
-        if lats:
-            lat_text = (
-                f"p50={p50:.0f} p95={p95:.0f} max={mx:.0f}"
-                if p50 is not None and p95 is not None and mx is not None
-                else "—"
+    if _speedtest_lock.locked():
+        await update.message.reply_text(t(chat_id, "speedtest_busy"))
+        return
+    async with _speedtest_lock:
+        if ramp_levels:
+            running = t(
+                chat_id,
+                "speedtest_ramp_running",
+                seconds=_speedtest_ramp_seconds(ramp_levels),
             )
         else:
-            lat_text = "—"
-        marker = ""
-        if n429 > 0 and first_429_interval is None:
-            first_429_interval = interval_ms
-            marker = "  ← first 429"
-        if aborted_early and n429 >= _SPEEDTEST_LEVEL_ABORT:
-            marker += "  (early stop)"
-        if n429 == 0 and ok > 0:
-            last_clean_interval = interval_ms
-        table_lines.append(
-            f"{interval_ms:>6}ms  {ok:>3} {n429:>3} {n_err:>3}   {lat_text}{marker}"
-        )
-    table = "\n".join(table_lines)
-
-    if last_clean_interval is not None:
-        rps = (1000.0 / last_clean_interval) if last_clean_interval > 0 else None
-        if rps is not None:
-            recommend = f"{last_clean_interval}ms  (≈ {rps:.1f} req/s)"
-        else:
-            recommend = "0ms  (RTT-bound)"
-    else:
-        recommend = "—"
-
-    first_429_text = f"{first_429_interval}ms" if first_429_interval is not None else "—"
-    retry_after_text = (
-        f"{last_retry_after:.1f}s" if last_retry_after is not None else "—"
-    )
-    addr_short = f"{test_address[:6]}…{test_address[-4:]}"
-
-    body = t(
-        chat_id,
-        "speedtest_report",
-        address=addr_short,
-        total=total_sent,
-        elapsed=elapsed,
-        table=table,
-        recommend=recommend,
-        first_429=first_429_text,
-        poll_interval=f"{poll_state['interval']:g}",
-        retry_after=retry_after_text,
-        note=t(chat_id, "speedtest_note_ip"),
-    )
-
+            running = t(chat_id, "speedtest_running")
+        progress = await update.message.reply_text(running)
+        snap = await _speedtest_measure(ctx.bot, ramp_levels)
+        _speedtest_last.clear()
+        _speedtest_last.update(snap)
+    text, markup = _speedtest_report(chat_id, snap)
     try:
-        await progress.edit_text(body, parse_mode="HTML")
+        await progress.edit_text(
+            text, parse_mode="HTML", reply_markup=markup, disable_web_page_preview=True
+        )
     except Exception:
         # Edit can fail if the message is too old or content too long; fall
         # back to a fresh send so the admin still sees results.
-        await update.message.reply_text(body, parse_mode="HTML")
+        await update.message.reply_text(
+            text, parse_mode="HTML", reply_markup=markup, disable_web_page_preview=True
+        )
+
+
+async def _speedtest_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE, data: str):
+    """The buttons under the /speedtest report: st:ramp,
+    st:apply:<seconds>:<budget> and st:reset."""
+    query = update.callback_query
+    chat_id = update.effective_chat.id
+    if not is_admin(chat_id):
+        await ctx.bot.send_message(chat_id=chat_id, text=t(chat_id, "admin_only"))
+        return
+    parts = data.split(":")
+    action = parts[1] if len(parts) > 1 else ""
+    notice = ""
+    if action == "ramp":
+        if _speedtest_lock.locked():
+            await ctx.bot.send_message(chat_id=chat_id, text=t(chat_id, "speedtest_busy"))
+            return
+        async with _speedtest_lock:
+            await _safe_edit(
+                query,
+                t(
+                    chat_id,
+                    "speedtest_ramp_running",
+                    seconds=_speedtest_ramp_seconds(SPEEDTEST_RAMP_LEVELS),
+                ),
+            )
+            snap = await _speedtest_measure(ctx.bot, SPEEDTEST_RAMP_LEVELS)
+            _speedtest_last.clear()
+            _speedtest_last.update(snap)
+    elif action == "apply":
+        tuning = _speedtest_tuning_args(parts[2:])
+        if tuning is None:
+            return
+        save_poll_tuning(*tuning)
+        notice = t(
+            chat_id,
+            "speedtest_applied",
+            floor=f"{POLL_INTERVAL_MIN:g}",
+            budget=f"{POLL_BUDGET_RPS:g}",
+        )
+    elif action == "reset":
+        save_poll_tuning(None, None)
+        notice = t(
+            chat_id,
+            "speedtest_reset_done",
+            floor=f"{POLL_INTERVAL_MIN:g}",
+            budget=f"{POLL_BUDGET_RPS:g}",
+        )
+    else:
+        return
+    snap = _speedtest_last or {"at": time.time(), "probe": {}, "tg_ms": [], "ramp": None}
+    text, markup = _speedtest_report(chat_id, snap, notice)
+    if not await _safe_edit(
+        query, text, parse_mode="HTML", reply_markup=markup, disable_web_page_preview=True
+    ):
+        await ctx.bot.send_message(
+            chat_id=chat_id,
+            text=text,
+            parse_mode="HTML",
+            reply_markup=markup,
+            disable_web_page_preview=True,
+        )
 
 
 async def cmd_threshold(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -7181,6 +8314,12 @@ async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     ack = None if own_answer else asyncio.ensure_future(_ack_callback(query))
     try:
         await _handle_callback(update, ctx)
+    except Exception:
+        if own_answer:
+            # Its branch failed, possibly before its toast: the client's
+            # loading spinner is stopped all the same.
+            await _ack_callback(query)
+        raise
     finally:
         if ack is not None:
             await ack
@@ -7209,6 +8348,11 @@ async def _handle_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             parse_mode="HTML",
             reply_markup=_start_keyboard(chat_id),
         )
+        return
+
+    # st:* — the buttons under the admin's /speedtest report.
+    if data.startswith("st:"):
+        await _speedtest_callback(update, ctx, data)
         return
 
     # admin:wl[*] — admin-only whitelist panel (root, add prompt, remove).
@@ -8636,11 +9780,40 @@ async def digest_loop(app: Application):
 #                        has arrived: until one does, the cached holdings may
 #                        predate the fill (they are not quoted on fill cards,
 #                        and a refresh is owed).
-# All four are pruned by the poll supervisor to the addresses still watched.
+#   _addr_poll_sent   -> when the address's last successful fills request
+#                        was sent: a fill that first shows up in the next
+#                        response became visible in the API after that.
+# All five are pruned by the poll supervisor to the addresses still watched.
 _addr_positions: dict[str, tuple[float, list[dict], dict[str, dict], frozenset]] = {}
 _addr_match_keys: dict[str, set[str]] = {}
 _positions_inflight: dict[str, tuple[float, asyncio.Task]] = {}
 _positions_stale: dict[str, float] = {}
+_addr_poll_sent: dict[str, float] = {}
+
+# Where the time between a fill on-chain and its card in Telegram went, for
+# the most recent alerts (/speedtest reports it). One dict per poll that
+# found new fills:
+#   exec       on-chain time of the newest of them (its executedAt)
+#   prev       when the previous successful fills request for the address
+#              was sent (the fill was not in its response); None if unknown
+#   sent/seen  when the request that returned the fill was sent / answered
+#   queued     when the card was handed to the Telegram outbox (None when
+#              there was nothing to send: muted wallet, dust, ...)
+#   delivered  when Telegram confirmed it (the first chat's copy)
+#   holdings   whether the card could quote the post-fill holdings
+ALERT_TRACE_MAX = 400
+alert_traces: deque = deque(maxlen=ALERT_TRACE_MAX)
+
+
+def _trace_delivered(trace: dict):
+    """Outbox callback stamping the delivery time of a traced alert."""
+
+    async def _stamp() -> None:
+        if trace["delivered"] is None:
+            trace["delivered"] = time.time()
+
+    return _stamp
+
 
 # Fill cards per 订单成交 message. A bigger burst goes out as several messages
 # (it used to be cut off after the first five, silently).
@@ -8731,7 +9904,7 @@ async def poll_loop(app: Application):
     rl_pause_logged_until = [0.0]
 
     connector = aiohttp.TCPConnector(
-        limit=max(100, POLL_CONCURRENCY * 2 + 16),
+        limit=POLL_CONNECTIONS,
         # Connections are reused poll after poll; resolving the API host
         # again is only needed when a new one has to be opened.
         ttl_dns_cache=300,
@@ -8757,6 +9930,7 @@ async def poll_loop(app: Application):
             match_keys: list[str],
             markets: dict,
             settled: dict,
+            trace: dict | None = None,
         ) -> bool:
             """Diff + notify one (chat, wallet) pair from the shared
             per-address fetch (see _poll_address). Returns False when there
@@ -8943,6 +10117,7 @@ async def poll_loop(app: Application):
                 _prune_resolved_markets(w, markets, _now_ts)
 
             blocks: list[str] = []  # For merged combined message.
+            fills_block_at: int | None = None  # index of the first fills block
 
             added_visible: list[dict] = []
             changed_visible: list[tuple[dict, float | None]] = []
@@ -9150,6 +10325,8 @@ async def poll_loop(app: Application):
                 fills_header = t(
                     chat_id, "fills_header", addr=display_addr, note=display_note
                 )
+                if cards:
+                    fills_block_at = len(blocks)
                 for group in card_groups:
                     blocks.append(fills_header + "\n\n".join(group))
 
@@ -9203,8 +10380,19 @@ async def poll_loop(app: Application):
                     outgoing = [BLOCK_SEPARATOR.join(blocks)]
                 else:
                     outgoing = blocks
-                for msg in outgoing:
-                    notify(app, chat_id, msg)
+                for i, msg in enumerate(outgoing):
+                    on_sent = None
+                    if (
+                        trace is not None
+                        and trace["queued"] is None
+                        and fills_block_at is not None
+                        and i == (0 if mode == "merged" else fills_block_at)
+                    ):
+                        # The first chat's card stands for the alert in the
+                        # latency statistics.
+                        trace["queued"] = time.time()
+                        on_sent = _trace_delivered(trace)
+                    notify(app, chat_id, msg, on_sent)
                 w.last_activity = time.time()
                 w.unsaved = max(w.unsaved, POLL_SAVE_ACTIVITY)
 
@@ -9251,14 +10439,37 @@ async def poll_loop(app: Application):
                     raise
                 w.last_saved = time.time()
 
-        def _start_positions(addr_key: str, address: str) -> tuple[float, asyncio.Task]:
-            """Start the (one) /v1/positions refresh of an address."""
-            refresh = (
-                time.time(),
-                asyncio.create_task(
-                    fetch_positions(session, address), name=f"positions:{addr_key}"
-                ),
+        def _next_poll_in(watchers: list[tuple[int, WatchedWallet]]) -> float:
+            """Seconds until an address is polled again: one turn of the poll
+            clock, or — when every watcher has a longer interval of its own —
+            the turn on which the first of them is due."""
+            interval = poll_state["interval"]
+            own = min((w.poll_interval_s or 0) for _chat_id, w in watchers)
+            if own <= interval:
+                return interval
+            return math.ceil((own - interval / 2) / interval) * interval
+
+        positions_running = [0]     # refreshes in flight (tasks not done)
+
+        def _positions_finished(_task: asyncio.Task) -> None:
+            positions_running[0] -= 1
+
+        def _start_positions(
+            addr_key: str, address: str, triggered: bool = False
+        ) -> tuple[float, asyncio.Task]:
+            """Start the (one) /v1/positions refresh of an address.
+            ``triggered``: by a new fill, i.e. without having waited for its
+            turn (see _positions_slot) — it is counted all the same."""
+            if triggered:
+                _positions_charge()
+                _positions_leave(addr_key)
+            task = asyncio.create_task(
+                fetch_positions(session, address, budgeted=True),
+                name=f"positions:{addr_key}",
             )
+            positions_running[0] += 1
+            task.add_done_callback(_positions_finished)
+            refresh = (time.time(), task)
             _positions_inflight[addr_key] = refresh
             return refresh
 
@@ -9322,22 +10533,46 @@ async def poll_loop(app: Application):
                         or (POSITION_CARDS and any(w.pending_closed for _, w in due))
                     )
                     # These are paced; one that gets no slot now asks again
-                    # on the next poll.
-                    and _positions_slot()
+                    # on the next poll, ahead of those that had theirs.
+                    and _positions_slot(
+                        addr_key, positions_running[0], _next_poll_in(watchers)
+                    )
                 ):
                     refresh = _start_positions(addr_key, address)
 
+                poll_sent = time.time()
                 matches_raw = await fetch_order_matches(session, address, first=20)
+            seen_at = time.time()
             matches_ok = isinstance(matches_raw, list)
             matches: list[dict] = matches_raw if matches_ok else []
             match_keys = [match_key(m) for m in matches]
             addr_new = False
+            trace: dict | None = None
             if matches_ok:
                 prev_keys = _addr_match_keys.get(addr_key)
                 addr_new = prev_keys is not None and any(
                     k not in prev_keys for k in match_keys
                 )
                 _addr_match_keys[addr_key] = set(match_keys)
+                prev_sent = _addr_poll_sent.get(addr_key)
+                _addr_poll_sent[addr_key] = poll_sent
+                if addr_new:
+                    executed = [
+                        ts
+                        for m, k in zip(matches, match_keys)
+                        if k not in prev_keys and (ts := _executed_ts(m)) is not None
+                    ]
+                    if executed:
+                        trace = {
+                            "exec": max(executed),
+                            "prev": prev_sent,
+                            "sent": poll_sent,
+                            "seen": seen_at,
+                            "queued": None,
+                            "delivered": None,
+                            "holdings": False,
+                        }
+                        alert_traces.append(trace)
             # Fills some due watcher has not announced yet — the ones that
             # are about to be rendered.
             fresh = [
@@ -9347,12 +10582,20 @@ async def poll_loop(app: Application):
             ]
             if addr_new:
                 _positions_stale[addr_key] = now
-            if (addr_new or (fresh and cached_pos is None)) and refresh is None:
+            if (
+                (addr_new or (fresh and cached_pos is None))
+                and refresh is None
+                # (With the endpoint hanging and that many requests stuck on
+                # it, one more would not come back in time for the card
+                # either: it goes out without its holdings line, and the
+                # refresh follows on the scheduled path.)
+                and positions_running[0] < POSITIONS_RUNNING_LIMIT
+            ):
                 # A fill we haven't seen changes the holdings right now —
                 # refresh positions immediately (never paced) so the card's
                 # total and the 已平仓 / alert bookkeeping don't wait for the
                 # cadence.
-                refresh = _start_positions(addr_key, address)
+                refresh = _start_positions(addr_key, address, triggered=True)
             # Only a payload requested since the fill showed up can describe
             # the holdings after it.
             stale_since = _positions_stale.get(addr_key, 0.0)
@@ -9421,6 +10664,15 @@ async def poll_loop(app: Application):
                 ((r.retry_after_s or 0) for r in rl_results),
                 default=0.0,
             )
+            if rl_hit and refresh_pending:
+                # The wallet backs off now and is not polled until that is
+                # over. The refresh still on its way would only be looked at
+                # then — and should it come back with a 429 of its own, that
+                # stale answer would count as a new one and send the wallet
+                # straight into a second, longer backoff.
+                if _positions_inflight.get(addr_key) is refresh:
+                    del _positions_inflight[addr_key]
+                refresh[1].cancel()
 
             # Anything but a list (None / RateLimited) is a failed fetch for
             # the diff + error accounting downstream.
@@ -9465,6 +10717,8 @@ async def poll_loop(app: Application):
             # A fill card quotes the holding only from a payload requested
             # since the fill showed up: an older one may predate it.
             card_positions = positions_by_key if positions_stamp >= stale_since else {}
+            if trace is not None:
+                trace["holdings"] = positions_stamp >= stale_since
 
             # Annotate positions/matches with their market payloads exactly
             # once — the dicts are shared by every watcher. Cached markets
@@ -9532,6 +10786,7 @@ async def poll_loop(app: Application):
                         match_keys=match_keys,
                         markets=markets,
                         settled=settled,
+                        trace=trace,
                     ):
                         notified.append((chat_id, w))
                 except Exception as e:
@@ -9591,6 +10846,13 @@ async def poll_loop(app: Application):
                         await asyncio.wait_for(clock.changed.wait(), delay)
                     except asyncio.TimeoutError:
                         pass
+                if _probe["hold_until"] > time.monotonic():
+                    # A /speedtest quota test is under way: sit it out and
+                    # take the next turn after it. (Short naps: the test
+                    # ends earlier than the hold it sets while it runs.)
+                    while (hold_s := _probe["hold_until"] - time.monotonic()) > 0:
+                        await asyncio.sleep(min(hold_s, 0.25))
+                    continue
                 last_turn = turn
                 watchers = groups.get(addr_key)
                 if not watchers:
@@ -9659,6 +10921,10 @@ async def poll_loop(app: Application):
                         _positions_inflight.pop(stale_addr)[1].cancel()
                     for stale_addr in [a for a in _positions_stale if a not in index]:
                         _positions_stale.pop(stale_addr, None)
+                    for stale_addr in [a for a in _addr_poll_sent if a not in index]:
+                        _addr_poll_sent.pop(stale_addr, None)
+                    for stale_addr in [a for a in _positions_waiting if a not in index]:
+                        _positions_leave(stale_addr)
 
                     for addr_key, task in list(loops.items()):
                         if task.done():
@@ -9687,6 +10953,8 @@ async def poll_loop(app: Application):
                 await asyncio.gather(*children, return_exceptions=True)
             _positions_inflight.clear()
             _positions_stale.clear()
+            _positions_waiting.clear()
+            _positions_expected.clear()
 
 
 # ==================== Main ====================
