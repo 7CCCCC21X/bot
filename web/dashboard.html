@@ -1449,9 +1449,12 @@ function renderStages() {
   const parts = split ? STAGES : [['chain_seen', 'o2'], ['seen_queued', 'o3'], ['queued_sent', 'o4']];
   const bar = h('div', {class: 'segbar'});
   const segs = parts.filter(([k]) => st[k] && st[k].p50 > 0);
+  const sum = segs.reduce((a, [k]) => a + st[k].p50, 0);
   for (const [k, cls] of segs) {
     const seg = h('i', {class: cls, tabindex: '0', role: 'img', 'aria-label': tr('st_' + k) + ': ' + dur(st[k].p50)});
-    seg.style.flexGrow = String(st[k].p50);
+    // Shares of 1000: flex factors that add up to less than 1 leave part of
+    // the bar empty (a total under a second did).
+    seg.style.flexGrow = String(1000 * st[k].p50 / sum);
     const show = (x, y) => tip.show(tr('st_' + k), [{value: dur(st[k].p50), name: 'p50', cls}, {value: dur(st[k].p90), name: 'p90', cls: 'none'}], x, y);
     seg.addEventListener('pointermove', (e) => show(e.clientX, e.clientY));
     seg.addEventListener('pointerleave', () => tip.hide());
