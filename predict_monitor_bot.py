@@ -13632,6 +13632,45 @@ async def on_error(update: object, ctx: ContextTypes.DEFAULT_TYPE):
     logger.error("Unhandled exception while processing update: %s", update, exc_info=ctx.error)
 
 
+# A command Telegram did not tag as one: "/dashboard" pasted with its
+# formatting (monospace text copied from a chat or a document arrives as
+# code, and code carries no bot_command entity, which CommandHandler
+# requires), or typed with a full-width slash (／, Chinese keyboards). Such
+# messages fell through to the paste handler and got no answer at all.
+_LOOSE_COMMAND_RE = re.compile(r"^[/／]([A-Za-z0-9_]{1,32})(?:@([A-Za-z0-9_]+))?(?=\s|$)")
+
+
+def _loose_command_handler(app: Application) -> MessageHandler:
+    """A handler that runs the command handlers registered so far for a known
+    command written without the command tag. Register it after them and
+    before the plain-text handlers."""
+    handlers: dict[str, CommandHandler] = {}
+    for handler in app.handlers.get(0, ()):
+        if isinstance(handler, CommandHandler):
+            for name in handler.commands:
+                handlers.setdefault(name, handler)
+    names = "|".join(sorted(handlers, key=len, reverse=True))
+    known = re.compile(rf"^[/／](?:{names})(?:@[A-Za-z0-9_]+)?(?=\s|$)", re.IGNORECASE)
+
+    async def on_loose_command(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+        text = update.message.text or ""
+        m = _LOOSE_COMMAND_RE.match(text)
+        if m is None:
+            return
+        if m.group(2) and m.group(2).lower() != (ctx.bot.username or "").lower():
+            return      # meant for another bot
+        handler = handlers.get(m.group(1).lower())
+        if handler is None or not handler.filters.check_update(update):
+            return
+        ctx.args = text.split()[1:]
+        await handler.callback(update, ctx)
+
+    return MessageHandler(
+        filters.UpdateType.MESSAGE & filters.TEXT & ~filters.COMMAND & filters.Regex(known),
+        on_loose_command,
+    )
+
+
 def _telegram_request() -> HTTPXRequest:
     """The bot's connection pool to Telegram: the library's default size,
     with idle connections kept much longer than httpx's 5 s (see
@@ -13930,6 +13969,9 @@ def main():
     app.add_handler(CommandHandler("portfolio", cmd_portfolio))
     app.add_handler(CommandHandler("stop", cmd_stop))
     app.add_handler(CommandHandler("lang", cmd_lang))
+    # After the commands and before the plain-text handlers: the same
+    # commands when they arrive without Telegram's command tag.
+    app.add_handler(_loose_command_handler(app))
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_error_handler(on_error)
     # Reply-based note edit capture (must not match /-commands).
