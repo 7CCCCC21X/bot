@@ -1,0 +1,1603 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<meta name="color-scheme" content="light dark">
+<title>Dashboard</title>
+<style nonce="__NONCE__">
+:root {
+  color-scheme: light;
+  --page: #f9f9f9; --surface: #ffffff; --ink: #191919; --ink2: #666666;
+  --grid: #e7e7e7; --axis: #c2c2c2; --ring: rgba(11, 11, 11, .10); --wash: rgba(11, 11, 11, .045);
+  --accent: #257de0;
+  --s1: #257de0; --s2: #f47230; --s3: #00b894;
+  --o1: #84b9f3; --o2: #338ced; --o3: #1b64be; --o4: #0e3d7e;
+  --good: #0aac23; --warning: #fbb315; --serious: #f18a59; --critical: #dc3c3d;
+  --shadow: 0 6px 20px rgba(0, 0, 0, .12);
+}
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme="light"])) {
+    color-scheme: dark;
+    --page: #0b0b0b; --surface: #191919; --ink: #efefef; --ink2: #9c9c9c;
+    --grid: #303030; --axis: #474747; --ring: rgba(255, 255, 255, .10); --wash: rgba(255, 255, 255, .06);
+    --accent: #338ced;
+    --s1: #338ced; --s2: #e76624; --s3: #00a888;
+    --o1: #1757ac; --o2: #257de0; --o3: #6aabf1; --o4: #b6d5f8;
+    --shadow: 0 6px 20px rgba(0, 0, 0, .5);
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --page: #0b0b0b; --surface: #191919; --ink: #efefef; --ink2: #9c9c9c;
+  --grid: #303030; --axis: #474747; --ring: rgba(255, 255, 255, .10); --wash: rgba(255, 255, 255, .06);
+  --accent: #338ced;
+  --s1: #338ced; --s2: #e76624; --s3: #00a888;
+  --o1: #1757ac; --o2: #257de0; --o3: #6aabf1; --o4: #b6d5f8;
+  --shadow: 0 6px 20px rgba(0, 0, 0, .5);
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html { -webkit-text-size-adjust: 100%; }
+body { margin: 0; background: var(--page); color: var(--ink); font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+.wrap { max-width: 1240px; margin: 0 auto; padding: 20px 16px 40px; }
+header.top { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 12px 24px; margin-bottom: 18px; }
+h1 { font-size: 20px; line-height: 1.3; margin: 0; font-weight: 600; }
+.meta { margin: 4px 0 0; color: var(--ink2); font-size: 13px; }
+.actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.actions form { margin: 0; }
+.btn, .seg button { font: inherit; font-size: 13px; color: var(--ink); background: var(--surface); border: 1px solid var(--ring); border-radius: 8px; padding: 6px 12px; cursor: pointer; }
+.seg { display: inline-flex; background: var(--surface); border: 1px solid var(--ring); border-radius: 8px; overflow: hidden; }
+.seg button { border: 0; border-radius: 0; background: transparent; }
+.seg button + button { border-left: 1px solid var(--ring); }
+.seg button[aria-pressed="true"] { background: var(--wash); font-weight: 600; }
+.btn:hover, .seg button:hover { background: var(--wash); }
+button:focus-visible, summary:focus-visible, .plot:focus-visible, .segbar i:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.banner { display: flex; gap: 10px; align-items: flex-start; margin: 0 0 16px; padding: 10px 14px; border-radius: 10px; background: var(--surface); border: 1px solid var(--ring); }
+.card { background: var(--surface); border: 1px solid var(--ring); border-radius: 12px; padding: 16px; min-width: 0; }
+.card h2 { font-size: 15px; line-height: 1.35; margin: 0; font-weight: 600; }
+.card .sub { margin: 2px 0 0; color: var(--ink2); font-size: 12.5px; }
+main { transition: opacity .2s; }
+main.stale { opacity: .55; }
+.kpis { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-bottom: 12px; }
+@media (min-width: 760px) { .kpis { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
+.tile.hero { grid-column: span 2; }
+.t-label { color: var(--ink2); font-size: 13px; }
+.t-value { display: flex; align-items: center; gap: 8px; font-size: 24px; font-weight: 600; line-height: 1.25; margin-top: 4px; overflow-wrap: anywhere; }
+.hero .t-value { font-size: 48px; line-height: 1.1; }
+.t-sub { color: var(--ink2); font-size: 12.5px; margin-top: 6px; }
+.chip { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--ink); margin-top: 8px; }
+.ico { flex: none; width: 18px; height: 18px; border-radius: 50%; display: inline-grid; place-items: center; font-size: 11px; font-weight: 700; line-height: 1; color: #ffffff; }
+.t-value .ico { width: 22px; height: 22px; font-size: 13px; }
+.ico.good { background: var(--good); }
+.ico.warning { background: var(--warning); color: #0b0b0b; }
+.ico.serious { background: var(--serious); }
+.ico.critical { background: var(--critical); }
+.cols3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: 12px; margin-bottom: 18px; }
+.cols2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 480px), 1fr)); gap: 12px; }
+dl.kv { margin: 10px 0 0; display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 7px 14px; font-size: 13.5px; }
+dl.kv dt { color: var(--ink2); }
+dl.kv dd { margin: 0; overflow-wrap: anywhere; }
+dl.kv dd .chip { margin-top: 0; }
+.filters { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; margin: 0 0 12px; }
+.filters .flabel { font-weight: 600; }
+.filters .note { color: var(--ink2); font-size: 12.5px; }
+.charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 520px), 1fr)); gap: 12px; margin-bottom: 12px; }
+figure.card { margin: 0; }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 16px; margin: 10px 0 6px; font-size: 12.5px; color: var(--ink2); }
+.legend[hidden] { display: none; }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.sw { flex: none; display: inline-block; width: 10px; height: 10px; border-radius: 2px; }
+.sw.line { width: 14px; height: 2px; border-radius: 1px; }
+.sw.dot { border-radius: 50%; }
+.sw.tri { width: 0; height: 0; border-radius: 0; border-left: 5px solid transparent; border-right: 5px solid transparent; border-top: 8px solid var(--critical); }
+.sw.c1, .key.c1 { background: var(--s1); } .sw.c2, .key.c2 { background: var(--s2); } .sw.c3, .key.c3 { background: var(--s3); }
+.sw.o1, .key.o1 { background: var(--o1); } .sw.o2, .key.o2 { background: var(--o2); }
+.sw.o3, .key.o3 { background: var(--o3); } .sw.o4, .key.o4 { background: var(--o4); }
+.plot { position: relative; margin-top: 4px; touch-action: pan-y; border-radius: 6px; }
+.plot svg { display: block; width: 100%; height: auto; overflow: visible; }
+.plot .empty { margin: 0; padding: 48px 8px; text-align: center; color: var(--ink2); }
+.grid { stroke: var(--grid); stroke-width: 1; shape-rendering: crispEdges; }
+.axis { stroke: var(--axis); stroke-width: 1; shape-rendering: crispEdges; }
+.tick { fill: var(--ink2); font-size: 11px; font-variant-numeric: tabular-nums; }
+.ref { stroke: var(--ink2); stroke-width: 1; shape-rendering: crispEdges; }
+.ref-label, .end-label { font-size: 11px; paint-order: stroke; stroke: var(--surface); stroke-width: 4px; stroke-linejoin: round; }
+.ref-label { fill: var(--ink2); }
+.end-label { fill: var(--ink); font-weight: 600; font-variant-numeric: tabular-nums; }
+.line { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.area { stroke: none; fill-opacity: .12; }
+.c1 .line { stroke: var(--s1); } .c2 .line { stroke: var(--s2); } .c3 .line { stroke: var(--s3); }
+.c1 .area, .c1 .pt, .hdot.c1, .dot.c1 { fill: var(--s1); }
+.c2 .area, .c2 .pt, .hdot.c2, .dot.c2 { fill: var(--s2); }
+.c3 .area, .c3 .pt, .hdot.c3, .dot.c3 { fill: var(--s3); }
+.cross { stroke: var(--ink2); stroke-width: 1; shape-rendering: crispEdges; pointer-events: none; }
+.hdot, .dot { stroke: var(--surface); stroke-width: 2; }
+.hdot { pointer-events: none; }
+.hring { fill: none; stroke: var(--ink); stroke-width: 2; pointer-events: none; }
+.mark { fill: var(--critical); }
+.tip { position: fixed; z-index: 10; left: 0; top: 0; pointer-events: none; min-width: 150px; max-width: 300px; background: var(--surface); color: var(--ink); border: 1px solid var(--ring); border-radius: 8px; padding: 8px 10px; box-shadow: var(--shadow); font-size: 12.5px; }
+.tip[hidden] { display: none; }
+.tip-title { color: var(--ink2); margin-bottom: 4px; }
+.tip-row { display: flex; align-items: center; gap: 8px; line-height: 1.6; }
+.tip-row b { font-weight: 600; font-variant-numeric: tabular-nums; }
+.tip-row span { color: var(--ink2); }
+.key { flex: none; display: inline-block; width: 12px; height: 2px; border-radius: 1px; }
+.key.none { background: transparent; }
+.key.tri { width: 0; height: 0; border-radius: 0; border-left: 4px solid transparent; border-right: 4px solid transparent; border-top: 6px solid var(--critical); margin: 0 2px; }
+.scroll { overflow-x: auto; }
+.scroll td:first-child { white-space: nowrap; }
+table { width: 100%; border-collapse: collapse; font-size: 13px; }
+th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--grid); vertical-align: top; }
+th { color: var(--ink2); font-weight: 500; font-size: 12px; white-space: nowrap; }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+td .muted { display: block; color: var(--ink2); font-size: 12px; }
+th .sw { margin-right: 6px; vertical-align: middle; }
+tr.total td { font-weight: 600; border-bottom: 0; }
+details.tv, details.more { margin-top: 10px; }
+details summary { cursor: pointer; color: var(--ink2); font-size: 12.5px; }
+.tv-body { max-height: 320px; overflow: auto; margin-top: 6px; }
+.recent { margin-bottom: 12px; }
+.recent .scroll { margin-top: 8px; }
+td .addr { white-space: nowrap; }
+td.via { white-space: nowrap; }
+td.via .muted { white-space: normal; }
+.segbar { display: flex; gap: 2px; height: 8px; border-radius: 4px; overflow: hidden; margin: 16px 0 10px; }
+.segbar i { flex: 1 1 0; min-width: 2px; }
+.segbar i:hover { filter: brightness(1.12); }
+.segbar .o1 { background: var(--o1); } .segbar .o2 { background: var(--o2); }
+.segbar .o3 { background: var(--o3); } .segbar .o4 { background: var(--o4); }
+ul.notes { margin: 10px 0 0; padding-left: 18px; color: var(--ink2); font-size: 12.5px; }
+ol.events { list-style: none; margin: 10px 0 0; padding: 0; font-size: 12.5px; max-height: 460px; overflow: auto; }
+ol.events li { display: grid; grid-template-columns: 64px 88px minmax(0, 1fr); gap: 8px; align-items: start; padding: 6px 0; border-bottom: 1px solid var(--grid); }
+ol.events time { color: var(--ink2); font-variant-numeric: tabular-nums; }
+ol.events .lvl { display: inline-flex; align-items: center; gap: 5px; }
+ol.events .lvl .ico { width: 16px; height: 16px; font-size: 10px; }
+ol.events .msg { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (max-width: 560px) {
+  ol.events li { grid-template-columns: auto minmax(0, 1fr); }
+  ol.events .msg { grid-column: 1 / -1; }
+  .hero .t-value { font-size: 40px; }
+}
+.foot { margin-top: 20px; color: var(--ink2); font-size: 12px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <div>
+      <h1 data-i18n="title"></h1>
+      <p class="meta" id="meta"></p>
+    </div>
+    <div class="actions">
+      <div class="seg" role="group" data-i18n-label="lang_label">
+        <button type="button" data-lang="zh" aria-pressed="false">中文</button>
+        <button type="button" data-lang="en" aria-pressed="false">EN</button>
+      </div>
+      <button type="button" class="btn" id="theme" data-i18n="theme"></button>
+      <form method="post" action="/logout"><button type="submit" class="btn" data-i18n="logout"></button></form>
+    </div>
+  </header>
+  <div class="banner" id="banner" role="alert" hidden></div>
+  <main id="main">
+    <section class="kpis" id="kpis" data-i18n-label="kpis_label"></section>
+    <section class="cols3">
+      <article class="card"><h2 data-i18n="c_title"></h2><dl class="kv" id="cadence"></dl></article>
+      <article class="card"><h2 data-i18n="r_title"></h2><p class="sub" data-i18n="r_sub"></p><div class="scroll"><table id="rtt"></table></div></article>
+      <article class="card"><h2 data-i18n="h_title"></h2><dl class="kv" id="health"></dl></article>
+    </section>
+    <div class="filters">
+      <span class="flabel" id="range-label" data-i18n="f_label"></span>
+      <div class="seg" role="group" aria-labelledby="range-label" id="ranges">
+        <button type="button" data-range="1800" data-i18n="f_30m" aria-pressed="false"></button>
+        <button type="button" data-range="7200" data-i18n="f_2h" aria-pressed="false"></button>
+        <button type="button" data-range="86400" data-i18n="f_24h" aria-pressed="false"></button>
+      </div>
+      <span class="note" id="since"></span>
+    </div>
+    <section class="charts">
+      <figure class="card" id="ch-rps">
+        <figcaption><h2 data-i18n="rps_title"></h2><p class="sub" id="rps-sub"></p></figcaption>
+        <div class="legend"></div>
+        <div class="plot" tabindex="0"></div>
+        <details class="tv"><summary data-i18n="table_view"></summary><div class="tv-body"></div></details>
+      </figure>
+      <figure class="card" id="ch-quota">
+        <figcaption><h2 data-i18n="q_title"></h2><p class="sub" id="q-sub"></p></figcaption>
+        <div class="legend"></div>
+        <div class="plot" tabindex="0"></div>
+        <details class="tv"><summary data-i18n="table_view"></summary><div class="tv-body"></div></details>
+      </figure>
+      <figure class="card" id="ch-alerts">
+        <figcaption><h2 data-i18n="a_title"></h2><p class="sub" data-i18n="a_sub"></p></figcaption>
+        <div class="legend"></div>
+        <div class="plot" tabindex="0"></div>
+      </figure>
+      <article class="card" id="stages">
+        <h2 data-i18n="st_title"></h2>
+        <p class="sub" id="st-sub"></p>
+        <div id="st-body"></div>
+      </article>
+    </section>
+    <article class="card recent" id="recent">
+      <h2 data-i18n="a_recent"></h2><p class="sub" data-i18n="a_recent_sub"></p>
+      <div id="alerts-recent"></div>
+    </article>
+    <section class="cols2">
+      <article class="card"><h2 data-i18n="api_title"></h2><p class="sub" data-i18n="api_sub"></p><div class="scroll"><table id="api"></table></div></article>
+      <article class="card"><h2 data-i18n="ev_title"></h2><p class="sub" data-i18n="ev_sub"></p><ol class="events" id="events"></ol></article>
+    </section>
+  </main>
+  <footer class="foot" data-i18n="foot"></footer>
+</div>
+<div class="tip" id="tip" role="status" hidden></div>
+<script nonce="__NONCE__">
+(() => {
+'use strict';
+
+/*I18N*/
+const L = {
+  zh: {
+    title: 'Predict 监控 · 管理看板',
+    lang_label: '语言',
+    theme: '深色 / 浅色',
+    logout: '退出登录',
+    meta_up: '已运行 {d}',
+    meta_ver: '版本 {v}',
+    meta_at: '更新于 {t}',
+    meta_refresh: '每 5 秒刷新',
+    b_signed_out: '登录已失效。在管理员聊天里给机器人发 /dashboard，获取新的登录链接。',
+    b_offline: '连不上机器人，正在重试。下面是 {d}前的数据。',
+    b_offline_first: '连不上机器人，正在重试……',
+    kpis_label: '当前状态',
+    u_ms: '{n} 毫秒',
+    u_s: '{n} 秒',
+    u_min: '{n} 分钟',
+    u_min_s: '{m} 分 {s} 秒',
+    u_h: '{n} 小时',
+    u_h_min: '{h} 小时 {m} 分',
+    u_d: '{n} 天',
+    u_rate: '{n} 次/秒',
+    none: '没有',
+    k_delay: '提醒延迟（中位数）',
+    k_delay_sub: '链上成交 → 送达 · 近 24 小时 {n} 条 · p90 {p90}',
+    k_delay_feed: '其中 {n} 条先由全站成交流发现',
+    k_delay_none: '近 24 小时还没有新成交提醒',
+    k_wallets: '监控钱包',
+    k_wallets_sub: '来自 {n} 个聊天',
+    k_paused: '{n} 个聊天暂停（{w} 个钱包）',
+    k_interval: '每个钱包查一次成交',
+    k_interval_val: '每 {d}',
+    k_interval_none: '没有钱包',
+    by_floor: '由最小间隔决定',
+    by_budget: '由预算决定：{n} 个钱包 ÷ {r}',
+    by_quota: '由 API 限额决定：{n} 个钱包 ÷ {r}',
+    by_hold: '收到 429 后放慢中，还要 {d}',
+    k_stalled: '本窗口额度快用完，平时每 {d}',
+    k_feed: '全站成交流',
+    feed_on: '运行中',
+    feed_starting: '启动中',
+    feed_quota: '等额度',
+    feed_refused: 'API 拒绝',
+    feed_error: '出错',
+    feed_off: '已关闭',
+    k_feed_on: '每 {d} 一次 · 一页 {n} 笔，覆盖 {span}',
+    k_feed_quota: '本窗口额度快用完，下个窗口继续',
+    k_feed_refused: 'HTTP {http}，{d}后再试；逐个钱包查询照常',
+    k_feed_error: '已 {d} 没有可用的回应',
+    k_feed_off: '已用 FEED_INTERVAL_S=0 关闭',
+    k_rps: 'API 请求',
+    k_rps_sub: '成交 {m} · 成交流 {f} · 持仓 {p} · 市场 {k}',
+    k_quota: '成交限额（本窗口）',
+    k_quota_val: '剩 {r}',
+    k_quota_sub: '共 {l} 次 / {w} · {d}后重置',
+    k_quota_sub_plain: '共 {l} 次 / {w}',
+    k_quota_none: 'API 还没在响应头里给出限额',
+    q_ok: '够用',
+    q_low: '本窗口被提前用掉，轮询已放慢',
+    q_out: '见底，轮询被压住',
+    q_others: '其他程序在用约 {r}',
+    k_429: '429（近 30 分钟）',
+    k_429_ok: '没有被限流',
+    k_429_bad: '被 API 限流过',
+    c_title: '轮询与限额',
+    c_fills: '查成交',
+    c_fills_v: '每个钱包每 {d} 一次',
+    c_fills_plan: '（平时每 {d}）',
+    c_budget: '成交预算',
+    c_budget_v: '设置 {set} · 生效 {eff} · 逐个钱包 {sweep}',
+    c_floor: '最小间隔',
+    c_tuned: '（用 /speedtest 调整过；环境变量为 {f} / {b}）',
+    c_feed: '全站成交流',
+    c_feed_v: '每 {d} 一次 · 占 {share} · 近 30 分钟触发 {t} 次、补查 {r} 次',
+    c_feed_off: '已关闭',
+    c_quota: '限额 · {ep}',
+    c_quota_v: '{l} 次 / {w} · 剩 {r}',
+    c_quota_reset: ' · {d}后重置',
+    c_quota_others: ' · 别人约占 {o}',
+    c_quota_distrust: ' · 重置时间不可信',
+    c_quota_none: 'API 还没在响应头里给出限额',
+    c_headers_v: '剩 {r} / {l}（{d}前）',
+    c_reserve: '余量',
+    c_reserve_v: '每个窗口留 {p}% 不用',
+    c_hold: '429 后放慢',
+    c_hold_v: '还要 {d}，期间不快于每 {c}',
+    c_held: '近 30 分钟',
+    c_held_v: '额度用完时被压住 {s} · 跳过窗口 {n} 次（{p}）',
+    c_positions: '持仓刷新',
+    c_positions_v: '每 {d} · 缓存 {c} 个钱包 · 刷新中 {r} · 排队 {q}',
+    ep_matches: '成交查询',
+    ep_feed: '全站成交流',
+    ep_positions: '持仓',
+    ep_markets: '市场',
+    ep_telegram: 'Telegram',
+    r_title: '往返耗时',
+    r_sub: 'API：近 10 分钟的真实请求 · Telegram：保活请求（近 1 小时）',
+    r_ep: '接口',
+    r_n: '样本',
+    r_none: '还没有数据',
+    h_title: '运行状态',
+    h_up: '已运行',
+    h_ver: '版本',
+    h_db: '数据库',
+    db_ok: '在持久卷上',
+    db_off: '不在持久卷上，重新部署会丢数据',
+    db_none: '没有持久卷，重新部署会丢数据',
+    h_paused: '暂停的聊天',
+    h_paused_v: '{n} 个（{w} 个钱包）',
+    h_throttled: '被限流的钱包',
+    h_throttled_row: '{w}：{d}后重试',
+    h_more: '还有 {n} 个',
+    h_markets: '市场缓存',
+    h_markets_v: '{c} 个 · 刷新中 {r} · 等待重试 {h}',
+    h_msgs: '消息',
+    h_msgs_v: '待发 {q} · 已发 {s} · 重试 {r} · 纯文本 {p} · 丢弃 {d}',
+    h_dropped: '有提醒没发出去',
+    f_label: '时间范围',
+    f_30m: '30 分钟',
+    f_2h: '2 小时',
+    f_24h: '24 小时',
+    f_since: '{t} 起才有记录（机器人启动后开始记，存在内存里）',
+    rps_title: '成交查询速率',
+    rps_sub: '每秒请求数，叠加；其他程序按额度窗口平均 · 每个点 {d}',
+    s_matches: '逐个钱包查成交',
+    s_feed: '全站成交流',
+    s_others: '其他程序（同一额度）',
+    s_total: '合计',
+    s_429: '收到 429',
+    ref_limit: '限额 {r}',
+    no_history: '还没有记录：每 10 秒记一次',
+    q_title: '成交限额剩余',
+    q_sub: '每个点：所在额度窗口里剩得最少的时候 · 到 0 就是额度用完了',
+    s_left: '剩余',
+    ref_reserve: '留作余量 {n} 次',
+    no_quota: 'API 还没在响应头里给出限额',
+    a_title: '每条提醒的延迟',
+    a_sub: '链上成交 → 送达 Telegram · 每个点是一条提醒',
+    via_sweep: '由逐个钱包查询发现',
+    via_feed: '由全站成交流发现',
+    via_sweep_short: '逐个查询',
+    via_feed_short: '全站成交流',
+    a_none: '这段时间没有新成交提醒',
+    a_capped: '超出图表上沿',
+    a_recent: '最近的提醒',
+    a_all: '全部 {n} 条',
+    a_recent_sub: '最新的在前 · 后几列是每个阶段的耗时',
+    a_time: '送达',
+    a_wallet: '钱包',
+    a_fills: '笔数',
+    a_via: '发现方式',
+    a_total: '合计',
+    a_late_label: '晚到原因',
+    a_chats: '{n} 个聊天',
+    a_noholdings: '无持仓行',
+    th_chain_api: '链上→API',
+    th_api_seen: 'API→发现',
+    th_seen_queued: '生成卡片',
+    th_queued_sent: '发送',
+    st_title: '时间花在哪',
+    st_sub: '这段时间 {n} 条提醒，各阶段的中位数和 p90',
+    st_none: '这段时间没有新成交提醒',
+    st_stage: '阶段',
+    st_chain_api: '链上成交 → API 可查',
+    st_api_seen: 'API 可查 → 机器人发现',
+    st_chain_seen: '链上成交 → 机器人发现',
+    st_seen_queued: '发现 → 卡片生成',
+    st_queued_sent: '卡片 → Telegram 送达',
+    st_total: '合计：链上成交 → 送达',
+    st_via: '{n} 条先由全站成交流发现',
+    st_noholdings: '{n} 张卡片没等到持仓数据，发出时不带持仓行',
+    st_late: '{n} 条晚到（{r}）',
+    st_api_note: '“链上成交 → API 可查”是 API 自身的索引延迟，机器人缩短不了。',
+    late_quota: '额度用尽暂停',
+    late_backoff: '429 退避',
+    late_own: '钱包自定义了更长间隔',
+    late_test: '限额压测',
+    late_other: '请求失败或过慢',
+    api_title: 'API 响应',
+    api_sub: '这段时间内每个接口的响应',
+    api_req: '请求',
+    api_ok: '成功',
+    api_timeout: '超时',
+    api_other: '其他',
+    api_avg: '平均',
+    ev_title: '日志',
+    ev_sub: '机器人这段时间的日志（INFO 及以上，最新在前）',
+    ev_none: '这段时间没有日志',
+    lvl_INFO: '信息',
+    lvl_WARNING: '警告',
+    lvl_ERROR: '错误',
+    lvl_CRITICAL: '严重',
+    table_view: '表格',
+    t_time: '时间',
+    kb_hint: '图表，可用左右方向键逐点查看',
+    foot: '看板只读取机器人自己的状态，不会向 Predict API 多发请求。图表数据存在内存里，机器人重启后重新记录。',
+  },
+  en: {
+    title: 'Predict monitor · Dashboard',
+    lang_label: 'Language',
+    theme: 'Dark / light',
+    logout: 'Sign out',
+    meta_up: 'Up {d}',
+    meta_ver: 'Version {v}',
+    meta_at: 'Updated {t}',
+    meta_refresh: 'Refreshes every 5 s',
+    b_signed_out: 'You are signed out. Send /dashboard to the bot from the admin chat for a new sign-in link.',
+    b_offline: 'Cannot reach the bot, retrying. The figures below are from {d} ago.',
+    b_offline_first: 'Cannot reach the bot, retrying…',
+    kpis_label: 'Current state',
+    u_ms: '{n} ms',
+    u_s: '{n} s',
+    u_min: '{n} min',
+    u_min_s: '{m} min {s} s',
+    u_h: '{n} h',
+    u_h_min: '{h} h {m} min',
+    u_d: '{n} d',
+    u_rate: '{n}/s',
+    none: 'None',
+    k_delay: 'Alert delay (median)',
+    k_delay_sub: 'On-chain fill → delivered · {n} in the last 24 h · p90 {p90}',
+    k_delay_feed: '{n} first spotted by the fill feed',
+    k_delay_none: 'No fill alerts in the last 24 hours',
+    k_wallets: 'Watched wallets',
+    k_wallets_sub: 'From {n} {n:chat|chats}',
+    k_paused: '{n} {n:chat|chats} paused ({w} {w:wallet|wallets})',
+    k_interval: 'Each wallet checked for fills',
+    k_interval_val: 'Every {d}',
+    k_interval_none: 'No wallets',
+    by_floor: 'Set by the minimum interval',
+    by_budget: 'Set by the budget: {n} {n:wallet|wallets} ÷ {r}',
+    by_quota: 'Set by the API quota: {n} {n:wallet|wallets} ÷ {r}',
+    by_hold: 'Slowed after a 429 for another {d}',
+    k_stalled: 'This window is nearly spent; usually every {d}',
+    k_feed: 'Fill feed',
+    feed_on: 'Running',
+    feed_starting: 'Starting',
+    feed_quota: 'Waiting for quota',
+    feed_refused: 'Refused by the API',
+    feed_error: 'Failing',
+    feed_off: 'Off',
+    k_feed_on: 'Every {d} · {n} {n:fill|fills} a page, covering {span}',
+    k_feed_quota: 'This window is nearly spent; resumes with the next',
+    k_feed_refused: 'HTTP {http}; tries again in {d}, wallet polls carry on',
+    k_feed_error: 'No usable answer for {d}',
+    k_feed_off: 'Turned off with FEED_INTERVAL_S=0',
+    k_rps: 'API requests',
+    k_rps_sub: 'Fills {m} · feed {f} · positions {p} · markets {k}',
+    k_quota: 'Fills quota (this window)',
+    k_quota_val: '{r} left',
+    k_quota_sub: '{l} per {w} · resets in {d}',
+    k_quota_sub_plain: '{l} per {w}',
+    k_quota_none: 'No quota in the response headers yet',
+    q_ok: 'Enough',
+    q_low: 'Window spent early, polling slowed',
+    q_out: 'Spent, polling held back',
+    q_others: 'Other programs use about {r}',
+    k_429: '429s (last 30 min)',
+    k_429_ok: 'No rate limiting',
+    k_429_bad: 'Rate limited by the API',
+    c_title: 'Polling and quota',
+    c_fills: 'Fill checks',
+    c_fills_v: 'Every {d} per wallet',
+    c_fills_plan: ' (usually every {d})',
+    c_budget: 'Fills budget',
+    c_budget_v: 'Set {set} · in effect {eff} · per wallet {sweep}',
+    c_floor: 'Minimum interval',
+    c_tuned: ' (set with /speedtest; the environment says {f} / {b})',
+    c_feed: 'Fill feed',
+    c_feed_v: 'Every {d} · takes {share} · {t} wallet {t:poll|polls} asked for in 30 min (+{r} {r:recheck|rechecks})',
+    c_feed_off: 'Off',
+    c_quota: 'Quota · {ep}',
+    c_quota_v: '{l} per {w} · {r} left',
+    c_quota_reset: ' · resets in {d}',
+    c_quota_others: ' · others use about {o}',
+    c_quota_distrust: ' · its reset header is unreliable',
+    c_quota_none: 'No quota in the response headers yet',
+    c_headers_v: '{r} of {l} left ({d} ago)',
+    c_reserve: 'Reserve',
+    c_reserve_v: '{p}% of each window kept spare',
+    c_hold: 'After a 429',
+    c_hold_v: 'No faster than every {c} for another {d}',
+    c_held: 'Last 30 min',
+    c_held_v: 'Held back {s} by spent windows · sat out {n} {n:window|windows} ({p})',
+    c_positions: 'Positions',
+    c_positions_v: 'Every {d} · {c} {c:wallet|wallets} cached · {r} refreshing · {q} waiting',
+    ep_matches: 'Fill checks',
+    ep_feed: 'Fill feed',
+    ep_positions: 'Positions',
+    ep_markets: 'Markets',
+    ep_telegram: 'Telegram',
+    r_title: 'Round trips',
+    r_sub: 'API: real requests over the last 10 min · Telegram: keep-warm pings over the last hour',
+    r_ep: 'Endpoint',
+    r_n: 'Samples',
+    r_none: 'No data yet',
+    h_title: 'Health',
+    h_up: 'Uptime',
+    h_ver: 'Version',
+    h_db: 'Database',
+    db_ok: 'On a persistent volume',
+    db_off: 'Not on the volume: a redeploy loses data',
+    db_none: 'No volume: a redeploy loses data',
+    h_paused: 'Paused chats',
+    h_paused_v: '{n} ({w} {w:wallet|wallets})',
+    h_throttled: 'Throttled wallets',
+    h_throttled_row: '{w}: retries in {d}',
+    h_more: '{n} more',
+    h_markets: 'Market cache',
+    h_markets_v: '{c} · {r} refreshing · {h} on hold',
+    h_msgs: 'Messages',
+    h_msgs_v: '{q} queued · {s} sent · {r} retried · {p} as plain text · {d} dropped',
+    h_dropped: 'Some alerts were not delivered',
+    f_label: 'Time range',
+    f_30m: '30 min',
+    f_2h: '2 hours',
+    f_24h: '24 hours',
+    f_since: 'Recorded since {t} (from the bot start, kept in memory)',
+    rps_title: 'Fills requests',
+    rps_sub: 'Requests per second, stacked; other programs averaged per quota window · one point per {d}',
+    s_matches: 'Wallet fill checks',
+    s_feed: 'Fill feed',
+    s_others: 'Other programs (same quota)',
+    s_total: 'Total',
+    s_429: '429 received',
+    ref_limit: 'Quota {r}',
+    no_history: 'Nothing recorded yet: one point every 10 s',
+    q_title: 'Fills quota left',
+    q_sub: 'Each point: the least left in its quota window · 0 means the quota ran out',
+    s_left: 'Left',
+    ref_reserve: 'Reserve {n}',
+    no_quota: 'No quota in the response headers yet',
+    a_title: 'Delay of each alert',
+    a_sub: 'On-chain fill → delivered on Telegram · one dot per alert',
+    via_sweep: 'Spotted by a wallet poll',
+    via_feed: 'Spotted by the fill feed',
+    via_sweep_short: 'Wallet poll',
+    via_feed_short: 'Fill feed',
+    a_none: 'No fill alerts in this range',
+    a_capped: 'Above the top of the chart',
+    a_recent: 'Latest alerts',
+    a_all: 'All {n}',
+    a_recent_sub: 'Newest first · the last columns are the time each stage took',
+    a_time: 'Delivered',
+    a_wallet: 'Wallet',
+    a_fills: 'Fills',
+    a_via: 'Spotted by',
+    a_total: 'Total',
+    a_late_label: 'Late because of',
+    a_chats: '{n} chats',
+    a_noholdings: 'No holdings line',
+    th_chain_api: 'Chain→API',
+    th_api_seen: 'API→seen',
+    th_seen_queued: 'Card',
+    th_queued_sent: 'Send',
+    st_title: 'Where the time goes',
+    st_sub: 'Median and p90 of each stage over {n} {n:alert|alerts} in this range',
+    st_none: 'No fill alerts in this range',
+    st_stage: 'Stage',
+    st_chain_api: 'On-chain → visible in the API',
+    st_api_seen: 'Visible → seen by the bot',
+    st_chain_seen: 'On-chain → seen by the bot',
+    st_seen_queued: 'Seen → card ready',
+    st_queued_sent: 'Card → delivered (Telegram)',
+    st_total: 'Total: on-chain → delivered',
+    st_via: '{n} first spotted by the fill feed',
+    st_noholdings: '{n} {n:card|cards} went out without {n:its|their} holdings line',
+    st_late: '{n} late ({r})',
+    st_api_note: '“On-chain → visible in the API” is the API indexing delay; the bot cannot shorten it.',
+    late_quota: 'a spent quota window',
+    late_backoff: 'a 429 backoff',
+    late_own: 'a longer interval of its own',
+    late_test: 'a quota test',
+    late_other: 'failed or slow requests',
+    api_title: 'API responses',
+    api_sub: 'Responses per endpoint over this range',
+    api_req: 'Requests',
+    api_ok: 'OK',
+    api_timeout: 'Timeout',
+    api_other: 'Other',
+    api_avg: 'Average',
+    ev_title: 'Log',
+    ev_sub: 'The bot log over this range, INFO and up, newest first',
+    ev_none: 'No log lines in this range',
+    lvl_INFO: 'Info',
+    lvl_WARNING: 'Warning',
+    lvl_ERROR: 'Error',
+    lvl_CRITICAL: 'Critical',
+    table_view: 'Table',
+    t_time: 'Time',
+    kb_hint: 'Chart: use the arrow keys to step through the points',
+    foot: 'The dashboard only reads the bot state: it sends no extra requests to the Predict API. Chart data lives in memory and starts afresh when the bot restarts.',
+  },
+};
+/*END*/
+
+const $ = (id) => document.getElementById(id);
+const SVGNS = 'http://www.w3.org/2000/svg';
+const store = {
+  get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
+  set(k, v) { try { localStorage.setItem(k, v); } catch (e) { /* private mode */ } },
+};
+const browserLang = (navigator.language || '').toLowerCase().startsWith('zh') ? 'zh' : 'en';
+let lang = store.get('dash.lang');
+if (lang !== 'zh' && lang !== 'en') lang = null;
+let range = Number(store.get('dash.range')) || 7200;
+if (![1800, 7200, 86400].includes(range)) range = 7200;
+let S = null;
+let lastOk = 0;
+let inflight = false;
+let signedOut = false;
+
+const curLang = () => lang || (S && S.lang === 'zh' ? 'zh' : S ? 'en' : browserLang);
+function tr(key, vars) {
+  const d = L[curLang()] || L.en;
+  let text = d[key] ?? L.en[key] ?? key;
+  if (vars) {
+    // {n:one|many}: the word that goes with the count n.
+    text = text.replace(/\{(\w+):([^|{}]*)\|([^{}]*)\}/g, (m, k, one, many) => (vars[k] != null ? (String(vars[k]) === '1' ? one : many) : m));
+    text = text.replace(/\{(\w+)\}/g, (m, k) => (vars[k] != null ? String(vars[k]) : m));
+  }
+  return text;
+}
+
+// --- DOM helpers (text always goes in as text, never as markup) -------------
+function h(tag, props, ...kids) {
+  const e = document.createElement(tag);
+  if (props) {
+    for (const k of Object.keys(props)) {
+      const v = props[k];
+      if (v == null || v === false) continue;
+      if (k === 'class') e.className = v;
+      else if (k === 'text') e.textContent = v;
+      else e.setAttribute(k, v === true ? '' : String(v));
+    }
+  }
+  for (const c of kids) if (c != null && c !== false) e.append(c);
+  return e;
+}
+function sv(tag, attrs) {
+  const e = document.createElementNS(SVGNS, tag);
+  if (attrs) for (const k of Object.keys(attrs)) if (attrs[k] != null) e.setAttribute(k, String(attrs[k]));
+  return e;
+}
+function svText(cls, x, y, text, anchor) {
+  const e = sv('text', {class: cls, x: x.toFixed(1), y: y.toFixed(1), 'text-anchor': anchor || 'start'});
+  e.textContent = text;
+  return e;
+}
+
+// --- formatting ----------------------------------------------------------------
+const NF = {};
+function num(v, digits = 0) {
+  if (v == null || !isFinite(v)) return '–';
+  const key = curLang() + digits;
+  const f = NF[key] || (NF[key] = new Intl.NumberFormat(curLang() === 'zh' ? 'zh-CN' : 'en-US', {maximumFractionDigits: digits}));
+  return f.format(v);
+}
+function dur(sec) {
+  if (sec == null || !isFinite(sec)) return '–';
+  sec = Math.max(0, sec);
+  if (sec < 0.9995) return tr('u_ms', {n: num(Math.round(sec * 1000))});
+  if (sec < 99.95) return tr('u_s', {n: num(sec, 1)});
+  if (sec < 3600) {
+    const total = Math.round(sec);
+    const m = Math.floor(total / 60), s = total % 60;
+    return s ? tr('u_min_s', {m, s}) : tr('u_min', {n: m});
+  }
+  if (sec < 172800) {
+    const total = Math.round(sec / 60);
+    const hh = Math.floor(total / 60), mm = total % 60;
+    return mm ? tr('u_h_min', {h: hh, m: mm}) : tr('u_h', {n: hh});
+  }
+  return tr('u_d', {n: num(sec / 86400, 1)});
+}
+function rate(v) {
+  if (v == null || !isFinite(v)) return '–';
+  return tr('u_rate', {n: num(v, v < 10 ? 1 : 0)});
+}
+function axisDur(v) {
+  if (v === 0) return '0';
+  return v < 1 ? tr('u_ms', {n: num(v * 1000)}) : tr('u_s', {n: num(v, 1)});
+}
+function clock(t, withSeconds) {
+  const opts = {hour: '2-digit', minute: '2-digit', hour12: false};
+  if (withSeconds) opts.second = '2-digit';
+  return new Date(t * 1000).toLocaleTimeString(curLang() === 'zh' ? 'zh-CN' : 'en-GB', opts);
+}
+function stamp(t) {
+  // Tooltips and tables: with the date when the range spans more than a day's part.
+  if (!S || S.range <= 7200) return clock(t, true);
+  return new Date(t * 1000).toLocaleString(curLang() === 'zh' ? 'zh-CN' : 'en-GB', {
+    month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
+  });
+}
+
+// --- status chips: a colour never stands alone (icon + label) -----------------
+const ICON = {good: '✓', warning: '!', serious: '!', critical: '✕'};
+function ico(status) { return h('span', {class: 'ico ' + status, 'aria-hidden': 'true', text: ICON[status]}); }
+function chip(status, text) { return h('div', {class: 'chip ' + status}, ico(status), h('span', {text})); }
+
+// --- the tooltip -----------------------------------------------------------------
+const tip = {
+  el: $('tip'),
+  show(title, rows, x, y) {
+    const el = this.el;
+    el.textContent = '';
+    el.append(h('div', {class: 'tip-title', text: title}));
+    for (const r of rows) {
+      el.append(h('div', {class: 'tip-row'}, h('i', {class: 'key ' + (r.cls || 'none'), 'aria-hidden': 'true'}), h('b', {text: r.value}), h('span', {text: r.name})));
+    }
+    el.hidden = false;
+    const box = el.getBoundingClientRect();
+    const pad = 8;
+    let left = x + 14, top = y + 14;
+    if (left + box.width + pad > window.innerWidth) left = x - box.width - 14;
+    if (top + box.height + pad > window.innerHeight) top = y - box.height - 14;
+    el.style.left = Math.max(pad, left) + 'px';
+    el.style.top = Math.max(pad, top) + 'px';
+  },
+  hide() { this.el.hidden = true; },
+};
+
+// --- scales ---------------------------------------------------------------------
+function niceStep(raw) {
+  const p = Math.pow(10, Math.floor(Math.log10(raw)));
+  const f = raw / p;
+  return (f <= 1 ? 1 : f <= 2 ? 2 : f <= 2.5 ? 2.5 : f <= 5 ? 5 : 10) * p;
+}
+function yTicks(max, count = 4) {
+  if (!(max > 0)) max = 1;
+  const step = niceStep(max / count);
+  const out = [];
+  for (let k = 0; k * step < max + step * 0.999; k++) out.push(Number((k * step).toPrecision(12)));
+  if (out.length < 2) out.push(step);
+  return out;
+}
+const X_STEPS = [60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200];
+function xTicks(t0, t1, width) {
+  const want = Math.max(2, Math.floor(width / 84));
+  const step = X_STEPS.find((s) => (t1 - t0) / s <= want) || X_STEPS[X_STEPS.length - 1];
+  const off = -new Date(t0 * 1000).getTimezoneOffset() * 60;
+  const out = [];
+  for (let t = Math.ceil((t0 + off) / step) * step - off; t <= t1; t += step) out.push(t);
+  return out;
+}
+function runs(ts, vs, gap) {
+  const out = [];
+  let run = [];
+  for (let i = 0; i < ts.length; i++) {
+    if (vs[i] == null) { if (run.length) out.push(run); run = []; continue; }
+    if (run.length && ts[i] - ts[run[run.length - 1]] > gap) { out.push(run); run = []; }
+    run.push(i);
+  }
+  if (run.length) out.push(run);
+  return out;
+}
+
+// --- a time-series chart: lines or (stacked) areas, crosshair, table view -----
+class TimeChart {
+  constructor(fig) {
+    this.fig = fig;
+    this.plot = fig.querySelector('.plot');
+    this.legendEl = fig.querySelector('.legend');
+    this.tv = fig.querySelector('details.tv');
+    this.tvBody = fig.querySelector('.tv-body');
+    this.d = null; this.g = null; this.idx = null; this.hoverT = null; this.active = false; this.pos = null;
+    const p = this.plot;
+    p.addEventListener('pointermove', (e) => this.pointer(e));
+    p.addEventListener('pointerdown', (e) => this.pointer(e));
+    p.addEventListener('pointerleave', () => this.leave());
+    p.addEventListener('focus', () => { if (p.matches(':focus-visible')) this.key({key: 'End', preventDefault() {}}); });
+    p.addEventListener('blur', () => this.leave());
+    p.addEventListener('keydown', (e) => this.key(e));
+    if (this.tv) this.tv.addEventListener('toggle', () => this.table());
+  }
+  set(d) { this.d = d; this.legend(); this.draw(); this.table(); }
+  total(i) {
+    let sum = 0, any = false;
+    for (const se of this.d.series) if (se.v[i] != null) { sum += se.v[i]; any = true; }
+    return any ? sum : null;
+  }
+  legend() {
+    const el = this.legendEl, d = this.d;
+    el.textContent = '';
+    el.hidden = !!d.noLegend;
+    if (d.noLegend) return;
+    const shape = d.stacked || d.area ? '' : ' line';
+    for (const se of d.series) el.append(h('span', null, h('i', {class: 'sw' + shape + ' ' + se.cls, 'aria-hidden': 'true'}), se.name));
+    if (d.marks && d.marks.some((m) => m)) el.append(h('span', null, h('i', {class: 'sw tri', 'aria-hidden': 'true'}), d.markName));
+  }
+  draw() {
+    const d = this.d, p = this.plot;
+    p.textContent = '';
+    this.g = null;
+    const n = d ? d.t.length : 0;
+    if (!n || !d.series.some((se) => se.v.some((v) => v != null))) {
+      p.append(h('p', {class: 'empty', text: d ? d.empty : ''}));
+      tip.hide();
+      return;
+    }
+    const W = Math.max(280, Math.round(p.clientWidth || 560));
+    const H = d.height || 210;
+    const M = {l: 54, r: 14, t: 16, b: 24};
+    const iw = W - M.l - M.r, ih = H - M.t - M.b;
+    const [t0, t1] = d.domain;
+    const X = (t) => M.l + ((t - t0) / (t1 - t0)) * iw;
+    const layers = [];
+    let acc = new Array(n).fill(0);
+    for (const se of d.series) {
+      const lo = acc.slice();
+      const hi = se.v.map((v, i) => (v == null ? null : d.stacked ? lo[i] + v : v));
+      if (d.stacked) acc = acc.map((a, i) => a + (se.v[i] || 0));
+      layers.push({se, lo, hi});
+    }
+    let vmax = 0;
+    for (const layer of layers) for (const v of layer.hi) if (v != null && v > vmax) vmax = v;
+    for (const r of d.refs || []) if (r.v != null && r.v > vmax) vmax = r.v;
+    if (d.yMax != null && d.yMax > vmax) vmax = d.yMax;
+    const ticks = d.ticks || yTicks(vmax);
+    const top = ticks[ticks.length - 1] || 1;
+    const Y = (v) => M.t + ih - (Math.min(Math.max(v, 0), top) / top) * ih;
+    const svg = sv('svg', {viewBox: `0 0 ${W} ${H}`, width: W, height: H, role: 'img', 'aria-label': d.label});
+    const grid = sv('g');
+    for (const v of ticks) {
+      const y = Math.round(Y(v)) + 0.5;
+      if (v > 0) grid.append(sv('line', {class: 'grid', x1: M.l, x2: W - M.r, y1: y, y2: y}));
+      grid.append(svText('tick', M.l - 8, y + 4, d.axisFmt(v), 'end'));
+    }
+    for (const t of xTicks(t0, t1, iw)) {
+      const x = X(t);
+      const anchor = x < M.l + 22 ? 'start' : x > W - M.r - 22 ? 'end' : 'middle';
+      grid.append(svText('tick', x, H - 6, clock(t), anchor));
+    }
+    svg.append(grid);
+    const areas = sv('g'), lines = sv('g');
+    const P = (i, v) => X(d.t[i]).toFixed(1) + ',' + Y(v).toFixed(1);
+    for (const layer of layers) {
+      const ga = sv('g', {class: layer.se.cls}), gl = sv('g', {class: layer.se.cls});
+      for (const run of runs(d.t, layer.hi, d.gap)) {
+        const upper = run.map((i, k) => (k ? 'L' : 'M') + P(i, layer.hi[i])).join('');
+        if (d.stacked || d.area) {
+          const lower = d.stacked
+            ? run.slice().reverse().map((i) => 'L' + P(i, layer.lo[i])).join('')
+            : 'L' + P(run[run.length - 1], 0) + 'L' + P(run[0], 0);
+          ga.append(sv('path', {class: 'area', d: upper + lower + 'Z'}));
+        }
+        if (run.length === 1) gl.append(sv('circle', {class: 'pt', cx: X(d.t[run[0]]).toFixed(1), cy: Y(layer.hi[run[0]]).toFixed(1), r: 3}));
+        else gl.append(sv('path', {class: 'line', d: upper}));
+      }
+      areas.append(ga);
+      lines.append(gl);
+    }
+    svg.append(areas, lines);
+    const base = Math.round(Y(0)) + 0.5;
+    svg.append(sv('line', {class: 'axis', x1: M.l, x2: W - M.r, y1: base, y2: base}));
+    for (const r of d.refs || []) {
+      if (r.v == null || !(r.v > 0)) continue;
+      const y = Math.round(Y(r.v)) + 0.5;
+      svg.append(sv('line', {class: 'ref', x1: M.l, x2: W - M.r, y1: y, y2: y}));
+      svg.append(svText('ref-label', M.l + 6, y - 5, r.label, 'start'));
+    }
+    if (d.marks) {
+      for (let i = 0; i < n; i++) {
+        if (!d.marks[i]) continue;
+        const x = X(d.t[i]);
+        svg.append(sv('path', {class: 'mark', d: `M${(x - 4).toFixed(1)},${M.t - 9}L${(x + 4).toFixed(1)},${M.t - 9}L${x.toFixed(1)},${M.t - 2}Z`}));
+      }
+    }
+    // The end label: the latest value (the stack's total) at its last point.
+    let last = n - 1;
+    while (last >= 0 && !layers.some((layer) => layer.hi[last] != null)) last--;
+    if (last >= 0) {
+      const tops = layers.map((layer) => layer.hi[last]).filter((v) => v != null);
+      const y = Y(Math.max(...tops));
+      const text = d.fmt(d.stacked ? this.total(last) : tops[tops.length - 1]);
+      svg.append(svText('end-label', X(d.t[last]) - 2, y < M.t + 18 ? y + 16 : y - 8, text, 'end'));
+    }
+    const cross = sv('line', {class: 'cross', y1: M.t, y2: M.t + ih, visibility: 'hidden'});
+    const dots = sv('g', {visibility: 'hidden'});
+    for (const layer of layers) dots.append(sv('circle', {class: 'hdot ' + layer.se.cls, r: 4}));
+    svg.append(cross, dots);
+    p.append(svg);
+    this.g = {W, H, M, X, Y, layers, cross, dots, svg};
+    if (this.active && this.hoverT != null) this.showAt(this.nearest(X(this.hoverT)), this.pos);
+  }
+  nearest(px) {
+    const t = this.d.t, X = this.g.X;
+    let lo = 0, hi = t.length - 1;
+    while (hi - lo > 1) { const m = (lo + hi) >> 1; if (X(t[m]) < px) lo = m; else hi = m; }
+    return Math.abs(X(t[lo]) - px) <= Math.abs(X(t[hi]) - px) ? lo : hi;
+  }
+  pointer(e) {
+    if (!this.g) return;
+    const r = this.g.svg.getBoundingClientRect();
+    const px = (e.clientX - r.left) * (this.g.W / r.width);
+    if (px < this.g.M.l - 12 || px > this.g.W - this.g.M.r + 12) { this.leave(); return; }
+    this.active = true;
+    this.pos = {x: e.clientX, y: e.clientY};
+    this.showAt(this.nearest(px), this.pos);
+  }
+  showAt(i, pos) {
+    const d = this.d, g = this.g;
+    if (!g || i == null) return;
+    this.idx = i;
+    this.hoverT = d.t[i];
+    const x = g.X(d.t[i]);
+    g.cross.setAttribute('x1', x.toFixed(1));
+    g.cross.setAttribute('x2', x.toFixed(1));
+    g.cross.setAttribute('visibility', 'visible');
+    g.layers.forEach((layer, k) => {
+      const c = g.dots.children[k];
+      const v = layer.hi[i];
+      if (v == null) { c.setAttribute('visibility', 'hidden'); return; }
+      c.setAttribute('cx', x.toFixed(1));
+      c.setAttribute('cy', g.Y(v).toFixed(1));
+      c.setAttribute('visibility', 'visible');
+    });
+    g.dots.setAttribute('visibility', 'visible');
+    const rows = [];
+    if (d.stacked) rows.push({value: d.fmt(this.total(i)), name: d.totalName, cls: 'none'});
+    for (const se of d.series) rows.push({value: d.fmt(se.v[i]), name: se.name, cls: se.cls});
+    if (d.marks && d.marks[i]) rows.push({value: num(d.marks[i]), name: d.markName, cls: 'tri'});
+    let where = pos;
+    if (!where) {
+      const r = g.svg.getBoundingClientRect();
+      where = {x: r.left + x * (r.width / g.W), y: r.top + r.height * 0.3};
+    }
+    tip.show(stamp(d.t[i]), rows, where.x, where.y);
+  }
+  leave() {
+    this.active = false; this.hoverT = null; this.idx = null;
+    if (this.g) { this.g.cross.setAttribute('visibility', 'hidden'); this.g.dots.setAttribute('visibility', 'hidden'); }
+    tip.hide();
+  }
+  key(e) {
+    if (!this.g) return;
+    const n = this.d.t.length;
+    let i = this.idx == null ? n - 1 : this.idx;
+    if (e.key === 'ArrowLeft') i = Math.max(0, i - 1);
+    else if (e.key === 'ArrowRight') i = Math.min(n - 1, i + 1);
+    else if (e.key === 'Home') i = 0;
+    else if (e.key === 'End') i = n - 1;
+    else if (e.key === 'Escape') { this.leave(); return; }
+    else return;
+    e.preventDefault();
+    this.active = true;
+    this.pos = null;
+    this.showAt(i, null);
+  }
+  table() {
+    if (!this.tv) return;
+    this.tvBody.textContent = '';
+    if (!this.tv.open || !this.d) return;
+    const d = this.d;
+    const head = h('tr', null, h('th', {text: tr('t_time')}));
+    if (d.stacked) head.append(h('th', {class: 'num', text: d.totalName}));
+    for (const se of d.series) head.append(h('th', {class: 'num'}, h('i', {class: 'sw ' + se.cls, 'aria-hidden': 'true'}), se.name));
+    const withMarks = d.marks && d.marks.some((m) => m);
+    if (withMarks) head.append(h('th', {class: 'num', text: d.markName}));
+    const body = h('tbody');
+    for (let i = d.t.length - 1; i >= 0; i--) {
+      const row = h('tr', null, h('td', {text: stamp(d.t[i])}));
+      if (d.stacked) row.append(h('td', {class: 'num', text: d.fmt(this.total(i))}));
+      for (const se of d.series) row.append(h('td', {class: 'num', text: d.fmt(se.v[i])}));
+      if (withMarks) row.append(h('td', {class: 'num', text: num(d.marks[i] || 0)}));
+      body.append(row);
+    }
+    if (!d.t.length) body.append(h('tr', null, h('td', {text: d.empty})));
+    this.tvBody.append(h('table', null, h('thead', null, head), body));
+  }
+}
+
+// --- a dot chart over time: one dot per alert ------------------------------------
+class DotChart {
+  constructor(fig) {
+    this.fig = fig;
+    this.plot = fig.querySelector('.plot');
+    this.legendEl = fig.querySelector('.legend');
+    this.d = null; this.g = null; this.idx = null; this.active = false; this.pos = null; this.key0 = null;
+    const p = this.plot;
+    p.addEventListener('pointermove', (e) => this.pointer(e));
+    p.addEventListener('pointerdown', (e) => this.pointer(e));
+    p.addEventListener('pointerleave', () => this.leave());
+    p.addEventListener('focus', () => { if (p.matches(':focus-visible')) this.key({key: 'End', preventDefault() {}}); });
+    p.addEventListener('blur', () => this.leave());
+    p.addEventListener('keydown', (e) => this.key(e));
+  }
+  set(d) {
+    this.d = d;
+    this.pts = d.points.slice().sort((a, b) => a.t - b.t);
+    this.legend();
+    this.draw();
+  }
+  legend() {
+    const el = this.legendEl;
+    el.textContent = '';
+    for (const se of this.d.series) el.append(h('span', null, h('i', {class: 'sw dot ' + se.cls, 'aria-hidden': 'true'}), se.name));
+  }
+  draw() {
+    const d = this.d, p = this.plot, pts = this.pts;
+    p.textContent = '';
+    this.g = null;
+    if (!pts.length) { p.append(h('p', {class: 'empty', text: d.empty})); tip.hide(); return; }
+    const W = Math.max(280, Math.round(p.clientWidth || 560));
+    const H = d.height || 210;
+    const M = {l: 54, r: 14, t: 16, b: 24};
+    const iw = W - M.l - M.r, ih = H - M.t - M.b;
+    const [t0, t1] = d.domain;
+    const X = (t) => M.l + ((t - t0) / (t1 - t0)) * iw;
+    const ys = pts.map((q) => q.y).sort((a, b) => a - b);
+    const p95 = ys[Math.min(ys.length - 1, Math.floor(ys.length * 0.95))];
+    const ticks = yTicks(Math.max(1, p95 * 1.25));
+    const top = ticks[ticks.length - 1];
+    const Y = (v) => M.t + ih - (Math.min(Math.max(v, 0), top) / top) * ih;
+    const svg = sv('svg', {viewBox: `0 0 ${W} ${H}`, width: W, height: H, role: 'img', 'aria-label': d.label});
+    for (const v of ticks) {
+      const y = Math.round(Y(v)) + 0.5;
+      if (v > 0) svg.append(sv('line', {class: 'grid', x1: M.l, x2: W - M.r, y1: y, y2: y}));
+      svg.append(svText('tick', M.l - 8, y + 4, axisDur(v), 'end'));
+    }
+    for (const t of xTicks(t0, t1, iw)) {
+      const x = X(t);
+      const anchor = x < M.l + 22 ? 'start' : x > W - M.r - 22 ? 'end' : 'middle';
+      svg.append(svText('tick', x, H - 6, clock(t), anchor));
+    }
+    const base = Math.round(Y(0)) + 0.5;
+    svg.append(sv('line', {class: 'axis', x1: M.l, x2: W - M.r, y1: base, y2: base}));
+    const coords = [];
+    const layer = sv('g');
+    for (const q of pts) {
+      const x = X(q.t), y = Y(q.y);
+      coords.push({x, y});
+      if (q.y > top) {
+        layer.append(sv('path', {class: 'dot ' + q.cls, d: `M${(x - 5).toFixed(1)},${(y + 4).toFixed(1)}L${(x + 5).toFixed(1)},${(y + 4).toFixed(1)}L${x.toFixed(1)},${(y - 5).toFixed(1)}Z`}));
+      } else {
+        layer.append(sv('circle', {class: 'dot ' + q.cls, cx: x.toFixed(1), cy: y.toFixed(1), r: 4}));
+      }
+    }
+    svg.append(layer);
+    const ring = sv('circle', {class: 'hring', r: 7, visibility: 'hidden'});
+    svg.append(ring);
+    p.append(svg);
+    this.g = {W, H, M, X, Y, top, coords, ring, svg};
+    if (this.active && this.key0 != null) {
+      const k = this.pts.findIndex((q) => q.key === this.key0);
+      if (k >= 0) this.showAt(k, this.pos); else this.leave();
+    }
+  }
+  pointer(e) {
+    if (!this.g) return;
+    const r = this.g.svg.getBoundingClientRect();
+    const scale = this.g.W / r.width;
+    const px = (e.clientX - r.left) * scale, py = (e.clientY - r.top) * scale;
+    let best = -1, bestD = 24 * scale;
+    this.g.coords.forEach((c, k) => {
+      const dd = Math.hypot(c.x - px, c.y - py);
+      if (dd <= bestD) { bestD = dd; best = k; }
+    });
+    if (best < 0) { this.leave(); return; }
+    this.active = true;
+    this.pos = {x: e.clientX, y: e.clientY};
+    this.showAt(best, this.pos);
+  }
+  showAt(k, pos) {
+    const g = this.g, q = this.pts[k];
+    if (!g || !q) return;
+    this.idx = k;
+    this.key0 = q.key;
+    const c = g.coords[k];
+    g.ring.setAttribute('cx', c.x.toFixed(1));
+    g.ring.setAttribute('cy', Math.min(c.y, g.Y(g.top)).toFixed(1));
+    g.ring.setAttribute('visibility', 'visible');
+    let where = pos;
+    if (!where) {
+      const r = g.svg.getBoundingClientRect();
+      where = {x: r.left + c.x * (r.width / g.W), y: r.top + c.y * (r.width / g.W)};
+    }
+    const rows = this.d.rows(q);
+    if (q.y > g.top) rows.push({value: tr('a_capped'), name: '', cls: 'none'});
+    tip.show(stamp(q.t), rows, where.x, where.y);
+  }
+  leave() {
+    this.active = false; this.idx = null; this.key0 = null;
+    if (this.g) this.g.ring.setAttribute('visibility', 'hidden');
+    tip.hide();
+  }
+  key(e) {
+    if (!this.g) return;
+    const n = this.pts.length;
+    let k = this.idx == null ? n - 1 : this.idx;
+    if (e.key === 'ArrowLeft') k = Math.max(0, k - 1);
+    else if (e.key === 'ArrowRight') k = Math.min(n - 1, k + 1);
+    else if (e.key === 'Home') k = 0;
+    else if (e.key === 'End') k = n - 1;
+    else if (e.key === 'Escape') { this.leave(); return; }
+    else return;
+    e.preventDefault();
+    this.active = true;
+    this.pos = null;
+    this.showAt(k, null);
+  }
+}
+
+const charts = {
+  rps: new TimeChart($('ch-rps')),
+  quota: new TimeChart($('ch-quota')),
+  alerts: new DotChart($('ch-alerts')),
+};
+
+// --- sections ---------------------------------------------------------------------
+function applyStatic() {
+  document.documentElement.lang = curLang() === 'zh' ? 'zh-CN' : 'en';
+  document.title = tr('title');
+  for (const e of document.querySelectorAll('[data-i18n]')) e.textContent = tr(e.dataset.i18n);
+  for (const e of document.querySelectorAll('[data-i18n-label]')) e.setAttribute('aria-label', tr(e.dataset.i18nLabel));
+  for (const b of document.querySelectorAll('[data-lang]')) b.setAttribute('aria-pressed', String(b.dataset.lang === curLang()));
+  for (const b of document.querySelectorAll('[data-range]')) b.setAttribute('aria-pressed', String(Number(b.dataset.range) === range));
+  for (const p of document.querySelectorAll('.plot')) p.setAttribute('aria-label', tr('kb_hint'));
+}
+
+function renderMeta() {
+  const parts = [tr('meta_up', {d: dur(S.now - S.started)})];
+  if (S.version) parts.push(tr('meta_ver', {v: S.version}));
+  parts.push(tr('meta_at', {t: clock(S.now, true)}), tr('meta_refresh'));
+  $('meta').textContent = parts.join(' · ');
+}
+
+function tile(o) {
+  const el = h('div', {class: 'card tile' + (o.hero ? ' hero' : '')});
+  el.append(h('div', {class: 't-label', text: o.label}));
+  const value = h('div', {class: 't-value'});
+  if (o.icon) value.append(ico(o.icon));
+  value.append(h('span', {text: o.value}));
+  el.append(value);
+  if (o.sub) el.append(h('div', {class: 't-sub', text: o.sub}));
+  if (o.status) el.append(chip(o.status, o.statusText));
+  return el;
+}
+
+function renderKpis() {
+  const out = [];
+  const a24 = S.alerts24, tot = a24.total;
+  let sub = tr('k_delay_none');
+  if (tot) {
+    sub = tr('k_delay_sub', {n: num(tot.n), p90: dur(tot.p90)});
+    if (a24.via && a24.via.feed) sub += ' · ' + tr('k_delay_feed', {n: num(a24.via.feed)});
+  }
+  out.push(tile({hero: true, label: tr('k_delay'), value: tot ? dur(tot.p50) : '–', sub}));
+
+  const w = S.wallets;
+  out.push(tile({
+    label: tr('k_wallets'), value: num(w.addresses), sub: tr('k_wallets_sub', {n: num(w.chats)}),
+    status: w.paused_chats ? 'warning' : null,
+    statusText: tr('k_paused', {n: num(w.paused_chats), w: num(w.paused_wallets)}),
+  }));
+
+  const c = S.cadence;
+  const why = c.limited_by === 'quota' ? tr('by_quota', {n: num(w.addresses), r: rate(c.sweep)})
+    : c.limited_by === 'budget' ? tr('by_budget', {n: num(w.addresses), r: rate(c.sweep)})
+    : c.limited_by === 'hold' ? tr('by_hold', {d: dur(c.hold_s)}) : tr('by_floor');
+  out.push(tile({
+    label: tr('k_interval'),
+    value: c.interval == null ? tr('k_interval_none') : tr('k_interval_val', {d: dur(c.interval)}),
+    sub: c.interval == null ? null : why,
+    status: c.stalled ? 'critical' : null,
+    statusText: tr('k_stalled', {d: dur(c.plan)}),
+  }));
+
+  const f = S.feed;
+  const fst = f.enabled ? f.status : 'off';
+  const ficon = {on: 'good', starting: 'warning', quota: 'warning', refused: 'critical', error: 'critical'}[fst] || null;
+  const fsub = fst === 'on' ? tr('k_feed_on', {d: dur(f.interval), n: num(f.count), span: dur(f.span_s)})
+    : fst === 'quota' ? tr('k_feed_quota')
+    : fst === 'refused' ? tr('k_feed_refused', {http: f.http, d: dur(f.retry_in)})
+    : fst === 'error' ? tr('k_feed_error', {d: dur(f.last_ok_ago)})
+    : fst === 'off' ? tr('k_feed_off') : null;
+  out.push(tile({label: tr('k_feed'), value: tr('feed_' + fst), icon: ficon, sub: fsub}));
+
+  const r = S.rates;
+  const all = ['matches', 'feed', 'positions', 'markets'].reduce((acc, k) => acc + (r[k] || 0), 0);
+  out.push(tile({
+    label: tr('k_rps'), value: rate(all),
+    sub: tr('k_rps_sub', {m: rate(r.matches), f: rate(r.feed), p: rate(r.positions), k: rate(r.markets)}),
+  }));
+
+  const q = S.quota.matches;
+  if (q) {
+    const spentEarly = q.allows != null && q.sustained != null && q.allows < 0.5 * q.sustained && !c.window_ending;
+    // (A fifth of the quota or more going to some other program on the key.)
+    const others = q.window_s && q.other_rps >= 0.2 * (q.limit / q.window_s);
+    const status = c.stalled ? 'critical' : spentEarly || others ? 'warning' : 'good';
+    out.push(tile({
+      label: tr('k_quota'), value: tr('k_quota_val', {r: num(q.remaining)}),
+      sub: q.window_s
+        ? (q.reset_in != null ? tr('k_quota_sub', {l: num(q.limit), w: dur(q.window_s), d: dur(q.reset_in)}) : tr('k_quota_sub_plain', {l: num(q.limit), w: dur(q.window_s)}))
+        : null,
+      status,
+      statusText: status === 'critical' ? tr('q_out') : spentEarly ? tr('q_low')
+        : others ? tr('q_others', {r: rate(q.other_rps)}) : tr('q_ok'),
+    }));
+  } else {
+    out.push(tile({label: tr('k_quota'), value: '–', sub: tr('k_quota_none')}));
+  }
+
+  out.push(tile({
+    label: tr('k_429'), value: num(S.n429),
+    status: S.n429 ? 'warning' : 'good', statusText: tr(S.n429 ? 'k_429_bad' : 'k_429_ok'),
+  }));
+  $('kpis').replaceChildren(...out);
+}
+
+function kv(dl, rows) {
+  dl.textContent = '';
+  for (const [k, v] of rows) {
+    if (v == null) continue;
+    dl.append(h('dt', {text: k}), typeof v === 'string' ? h('dd', {text: v}) : h('dd', null, v));
+  }
+}
+
+function renderCadence() {
+  const c = S.cadence, st = S.settings, f = S.feed;
+  const rows = [];
+  if (c.interval != null) {
+    let v = tr('c_fills_v', {d: dur(c.interval)});
+    if (c.plan != null && Math.abs(c.plan - c.interval) > 0.05) v += tr('c_fills_plan', {d: dur(c.plan)});
+    rows.push([tr('c_fills'), v]);
+  }
+  rows.push([tr('c_budget'), tr('c_budget_v', {set: rate(st.budget), eff: rate(c.budget), sweep: rate(c.sweep)})]);
+  rows.push([tr('c_floor'), dur(st.floor) + (st.tuned ? tr('c_tuned', {f: dur(st.env_floor), b: rate(st.env_budget)}) : '')]);
+  rows.push([tr('c_feed'), f.enabled
+    ? tr('c_feed_v', {d: dur(f.interval), share: rate(f.share), t: num(f.triggers), r: num(f.rechecks)})
+    : tr('c_feed_off')]);
+  const names = {matches: tr('ep_matches'), positions: tr('ep_positions'), markets: tr('ep_markets')};
+  for (const ep of ['matches', 'positions', 'markets']) {
+    const q = S.quota[ep];
+    if (!q) continue;
+    let v = tr('c_quota_v', {l: num(q.limit), w: q.window_s ? dur(q.window_s) : '?', r: num(q.remaining)});
+    if (q.reset_in != null) v += tr('c_quota_reset', {d: dur(q.reset_in >= 10 ? Math.round(q.reset_in) : q.reset_in)});
+    if (q.other_rps >= 1) v += tr('c_quota_others', {o: rate(q.other_rps)});
+    if (q.distrust) v += tr('c_quota_distrust');
+    rows.push([tr('c_quota', {ep: names[ep]}), v]);
+  }
+  if (!Object.keys(S.quota).length) {
+    const hd = S.headers;
+    rows.push([tr('c_quota', {ep: names.matches}), hd ? tr('c_headers_v', {r: num(hd.remaining), l: num(hd.limit), d: dur(hd.age_s)}) : tr('c_quota_none')]);
+  }
+  rows.push([tr('c_reserve'), tr('c_reserve_v', {p: num(st.reserve_pct, 1)})]);
+  if (c.hold_s > 0) rows.push([tr('c_hold'), tr('c_hold_v', {d: dur(c.hold_s), c: dur(Math.max(st.cautious, st.floor))})]);
+  if (c.stalled_s >= 1 || c.pauses) rows.push([tr('c_held'), tr('c_held_v', {s: dur(c.stalled_s), n: num(c.pauses), p: dur(c.paused_s)})]);
+  const pos = S.positions;
+  rows.push([tr('c_positions'), tr('c_positions_v', {d: dur(st.positions_every || c.interval), c: num(pos.cached), r: num(pos.refreshing), q: num(pos.in_line)})]);
+  kv($('cadence'), rows);
+}
+
+function renderRtt() {
+  const t = $('rtt');
+  t.textContent = '';
+  const keys = ['matches', 'feed', 'positions', 'markets', 'telegram'].filter((k) => S.rtt[k]);
+  if (!keys.length) { t.append(h('tbody', null, h('tr', null, h('td', {text: tr('r_none')})))); return; }
+  t.append(h('thead', null, h('tr', null, h('th', {text: tr('r_ep')}), h('th', {class: 'num', text: 'p50'}), h('th', {class: 'num', text: 'p95'}), h('th', {class: 'num', text: tr('r_n')}))));
+  const body = h('tbody');
+  for (const k of keys) {
+    const r = S.rtt[k];
+    body.append(h('tr', null, h('td', {text: tr('ep_' + k)}), h('td', {class: 'num', text: dur(r.p50 / 1000)}), h('td', {class: 'num', text: dur(r.p95 / 1000)}), h('td', {class: 'num', text: num(r.n)})));
+  }
+  t.append(body);
+}
+
+function renderHealth() {
+  const rows = [[tr('h_up'), dur(S.now - S.started)], [tr('h_ver'), S.version || '–']];
+  const db = S.db || {};
+  if (db.on_volume != null) {
+    rows.push([tr('h_db'), db.on_volume ? chip('good', tr('db_ok')) : chip('critical', tr(db.volume ? 'db_off' : 'db_none'))]);
+  }
+  const w = S.wallets;
+  rows.push([tr('h_paused'), w.paused_chats ? tr('h_paused_v', {n: num(w.paused_chats), w: num(w.paused_wallets)}) : tr('none')]);
+  const th = S.throttled;
+  if (th.count) {
+    const box = h('div');
+    for (const r of th.top.slice(0, 4)) box.append(h('div', {text: tr('h_throttled_row', {w: r.wallet, d: dur(r.retry_in)})}));
+    if (th.count > 4) box.append(h('div', {class: 'muted', text: tr('h_more', {n: num(th.count - 4)})}));
+    rows.push([tr('h_throttled'), box]);
+  } else {
+    rows.push([tr('h_throttled'), tr('none')]);
+  }
+  const m = S.markets;
+  rows.push([tr('h_markets'), tr('h_markets_v', {c: num(m.cached), r: num(m.refreshing), h: num(m.held)})]);
+  const o = S.outbox;
+  const msgs = tr('h_msgs_v', {q: num(o.queued), s: num(o.sent), r: num(o.retried), p: num(o.plain), d: num(o.dropped)});
+  rows.push([tr('h_msgs'), o.dropped ? h('div', null, h('div', {text: msgs}), chip('warning', tr('h_dropped'))) : msgs]);
+  kv($('health'), rows);
+}
+
+function renderFilters() {
+  const from = S.history_from;
+  $('since').textContent = from && from > S.now - S.range + S.sample_s ? tr('f_since', {t: stamp(from)}) : '';
+}
+
+function domain() { return [S.now - S.range, S.now]; }
+function gapOf(Hs) { return Math.max(Hs.step * 2.5, S.sample_s * 3); }
+
+function renderRps() {
+  const Hs = S.history;
+  const q = S.quota.matches;
+  const refs = [];
+  if (q && q.window_s) refs.push({v: q.limit / q.window_s, label: tr('ref_limit', {r: rate(q.limit / q.window_s)})});
+  charts.rps.set({
+    t: Hs.t, domain: domain(), gap: gapOf(Hs), stacked: true,
+    series: [
+      {name: tr('s_matches'), cls: 'c1', v: Hs.matches},
+      {name: tr('s_feed'), cls: 'c2', v: Hs.feed},
+      {name: tr('s_others'), cls: 'c3', v: Hs.others || []},
+    ],
+    refs, fmt: rate, axisFmt: (v) => num(v), totalName: tr('s_total'),
+    marks: Hs.n429, markName: tr('s_429'),
+    label: tr('rps_title'), empty: tr('no_history'),
+  });
+  $('rps-sub').textContent = tr('rps_sub', {d: dur(Hs.step)});
+}
+
+function renderQuota() {
+  const Hs = S.history, q = S.quota.matches;
+  const limits = Hs.limit.filter((v) => v != null);
+  const limit = q ? q.limit : (limits.length ? Math.max(...limits) : null);
+  charts.quota.set({
+    t: Hs.t, domain: domain(), gap: gapOf(Hs), area: true, noLegend: true,
+    series: [{name: tr('s_left'), cls: 'c1', v: Hs.remaining}],
+    // (Zoomed to the line, with room for twice the reserve: what matters is
+    // how close it came to 0.)
+    yMax: Math.min(limit || Infinity, Math.max(q && q.reserve ? 2 * q.reserve : 0, ...Hs.remaining.filter((v) => v != null).map((v) => v * 1.1))),
+    refs: q && q.reserve ? [{v: q.reserve, label: tr('ref_reserve', {n: num(q.reserve)})}] : [],
+    fmt: (v) => num(v), axisFmt: (v) => num(v),
+    label: tr('q_title'), empty: tr(q ? 'no_history' : 'no_quota'),
+  });
+  $('q-sub').textContent = tr('q_sub');
+}
+
+const STAGES = [['chain_api', 'o1'], ['api_seen', 'o2'], ['seen_queued', 'o3'], ['queued_sent', 'o4']];
+function alertRows(q) {
+  const i = q.item;
+  const rows = [{value: dur(i.total), name: tr('a_total'), cls: q.cls}];
+  if (i.chain_api != null) {
+    rows.push({value: dur(i.chain_api), name: tr('st_chain_api'), cls: 'o1'});
+    rows.push({value: dur(i.api_seen), name: tr('st_api_seen'), cls: 'o2'});
+  } else {
+    rows.push({value: dur(i.chain_seen), name: tr('st_chain_seen'), cls: 'o2'});
+  }
+  if (i.seen_queued != null) rows.push({value: dur(i.seen_queued), name: tr('st_seen_queued'), cls: 'o3'});
+  if (i.queued_sent != null) rows.push({value: dur(i.queued_sent), name: tr('st_queued_sent'), cls: 'o4'});
+  rows.push({value: i.note || i.wallet || '–', name: tr('a_wallet'), cls: 'none'});
+  rows.push({value: tr(i.via === 'feed' ? 'via_feed_short' : 'via_sweep_short'), name: tr('a_via'), cls: 'none'});
+  if (i.late) rows.push({value: tr('late_' + i.late), name: tr('a_late_label'), cls: 'none'});
+  return rows;
+}
+
+function alertTable(items) {
+  const head = h('tr', null,
+    h('th', {text: tr('a_time')}), h('th', {text: tr('a_wallet')}), h('th', {class: 'num', text: tr('a_fills')}),
+    h('th', {text: tr('a_via')}));
+  for (const [k, cls] of STAGES) head.append(h('th', {class: 'num', title: tr('st_' + k)}, h('i', {class: 'sw ' + cls, 'aria-hidden': 'true'}), tr('th_' + k)));
+  head.append(h('th', {class: 'num', text: tr('a_total')}));
+  const body = h('tbody');
+  for (const i of items) {
+    const who = h('td', null, i.note || h('span', {class: 'addr', text: i.wallet || '–'}));
+    if (i.note && i.wallet) who.append(h('span', {class: 'muted addr', text: i.wallet}));
+    if (i.chats > 1) who.append(h('span', {class: 'muted', text: tr('a_chats', {n: num(i.chats)})}));
+    const via = h('td', {class: 'via'}, tr(i.via === 'feed' ? 'via_feed_short' : 'via_sweep_short'));
+    if (i.late) via.append(h('span', {class: 'muted', text: tr('a_late_label') + ': ' + tr('late_' + i.late)}));
+    if (!i.holdings) via.append(h('span', {class: 'muted', text: tr('a_noholdings')}));
+    const row = h('tr', null, h('td', {class: 'num', text: stamp(i.delivered ?? i.seen)}), who, h('td', {class: 'num', text: num(i.fills)}), via);
+    for (const [k] of STAGES) {
+      const v = k === 'chain_api' && i.chain_api == null ? null : i[k];
+      row.append(h('td', {class: 'num', text: dur(v)}));
+    }
+    row.append(h('td', {class: 'num', text: dur(i.total)}));
+    body.append(row);
+  }
+  return h('div', {class: 'scroll'}, h('table', null, h('thead', null, head), body));
+}
+
+function renderAlerts() {
+  const items = S.alerts.items.filter((i) => i.queued != null);
+  const points = items.filter((i) => i.delivered != null && i.total != null).map((i) => ({
+    t: i.delivered, y: i.total, cls: i.via === 'feed' ? 'c2' : 'c1', item: i, key: i.exec + ':' + i.seen,
+  }));
+  charts.alerts.set({
+    points, domain: domain(), rows: alertRows, label: tr('a_title'), empty: tr('a_none'),
+    series: [{name: tr('via_sweep'), cls: 'c1'}, {name: tr('via_feed'), cls: 'c2'}],
+  });
+  const box = $('alerts-recent');
+  box.textContent = '';
+  if (!items.length) { box.append(h('p', {class: 'sub', text: tr('a_none')})); return; }
+  box.append(alertTable(items.slice(0, 6)));
+  if (items.length > 6) {
+    const more = h('details', {class: 'more'}, h('summary', {text: tr('a_all', {n: num(items.length)})}));
+    more.addEventListener('toggle', () => {
+      if (more.open && more.children.length === 1) more.append(h('div', {class: 'tv-body'}, alertTable(items)));
+    }, {once: true});
+    box.append(more);
+  }
+}
+
+function renderStages() {
+  const al = S.alerts, st = al.stages;
+  const body = $('st-body');
+  body.textContent = '';
+  $('st-sub').textContent = al.carded ? tr('st_sub', {n: num(al.carded)}) : '';
+  if (!al.carded || !st.total) { body.append(h('p', {class: 'sub', text: tr('st_none')})); return; }
+  const split = st.chain_api && st.chain_api.n >= Math.max(3, Math.floor(al.count / 2));
+  const parts = split ? STAGES : [['chain_seen', 'o2'], ['seen_queued', 'o3'], ['queued_sent', 'o4']];
+  const bar = h('div', {class: 'segbar'});
+  const segs = parts.filter(([k]) => st[k] && st[k].p50 > 0);
+  const sum = segs.reduce((a, [k]) => a + st[k].p50, 0);
+  for (const [k, cls] of segs) {
+    const seg = h('i', {class: cls, tabindex: '0', role: 'img', 'aria-label': tr('st_' + k) + ': ' + dur(st[k].p50)});
+    // Shares of 1000: flex factors that add up to less than 1 leave part of
+    // the bar empty (a total under a second did).
+    seg.style.flexGrow = String(1000 * st[k].p50 / sum);
+    const show = (x, y) => tip.show(tr('st_' + k), [{value: dur(st[k].p50), name: 'p50', cls}, {value: dur(st[k].p90), name: 'p90', cls: 'none'}], x, y);
+    seg.addEventListener('pointermove', (e) => show(e.clientX, e.clientY));
+    seg.addEventListener('pointerleave', () => tip.hide());
+    seg.addEventListener('focus', () => { const r = seg.getBoundingClientRect(); show(r.left + r.width / 2, r.bottom); });
+    seg.addEventListener('blur', () => tip.hide());
+    bar.append(seg);
+  }
+  body.append(bar);
+  const rows = h('tbody');
+  for (const [k, cls] of parts) {
+    const v = st[k];
+    if (!v) continue;
+    rows.append(h('tr', null, h('td', null, h('i', {class: 'sw ' + cls, 'aria-hidden': 'true'}), ' ', tr('st_' + k)), h('td', {class: 'num', text: dur(v.p50)}), h('td', {class: 'num', text: dur(v.p90)})));
+  }
+  rows.append(h('tr', {class: 'total'}, h('td', {text: tr('st_total')}), h('td', {class: 'num', text: dur(st.total.p50)}), h('td', {class: 'num', text: dur(st.total.p90)})));
+  body.append(h('div', {class: 'scroll'}, h('table', null,
+    h('thead', null, h('tr', null, h('th', {text: tr('st_stage')}), h('th', {class: 'num', text: 'p50'}), h('th', {class: 'num', text: 'p90'}))),
+    rows)));
+  const notes = h('ul', {class: 'notes'});
+  if (al.via.feed) notes.append(h('li', {text: tr('st_via', {n: num(al.via.feed)})}));
+  if (al.no_holdings) notes.append(h('li', {text: tr('st_noholdings', {n: num(al.no_holdings)})}));
+  for (const [reason, n] of Object.entries(al.late || {})) notes.append(h('li', {text: tr('st_late', {n: num(n), r: tr('late_' + reason)})}));
+  if (split) notes.append(h('li', {text: tr('st_api_note')}));
+  if (notes.children.length) body.append(notes);
+}
+
+function renderApi() {
+  const t = $('api');
+  t.textContent = '';
+  const cols = ['ok', '429', '5xx', 'timeout', 'other'];
+  t.append(h('thead', null, h('tr', null,
+    h('th', {text: tr('r_ep')}), h('th', {class: 'num', text: tr('api_req')}), h('th', {class: 'num', text: tr('api_avg')}),
+    h('th', {class: 'num', text: tr('api_ok')}), h('th', {class: 'num', text: '429'}), h('th', {class: 'num', text: '5xx'}),
+    h('th', {class: 'num', text: tr('api_timeout')}), h('th', {class: 'num', text: tr('api_other')}))));
+  const body = h('tbody');
+  const span = Math.min(S.range, S.now - S.started);
+  for (const ep of ['matches', 'feed', 'positions', 'markets']) {
+    const c = S.api[ep] || {};
+    const total = cols.reduce((a, k) => a + (c[k] || 0), 0);
+    if (ep === 'feed' && !total && !S.feed.enabled) continue;
+    const row = h('tr', null, h('td', {text: tr('ep_' + ep)}), h('td', {class: 'num', text: num(total)}), h('td', {class: 'num', text: rate(span > 0 ? total / span : null)}));
+    for (const k of cols) {
+      const v = c[k] || 0;
+      const cell = h('td', {class: 'num'});
+      if (v && k !== 'ok') cell.append(ico(k === '429' ? 'warning' : 'critical'), ' ');
+      cell.append(num(v));
+      row.append(cell);
+    }
+    body.append(row);
+  }
+  t.append(body);
+}
+
+function renderEvents() {
+  const ol = $('events');
+  ol.textContent = '';
+  if (!S.events.length) { ol.append(h('li', null, h('span', {class: 'msg', text: tr('ev_none')}))); return; }
+  for (const e of S.events) {
+    const status = e.level === 'WARNING' ? 'warning' : e.level === 'ERROR' || e.level === 'CRITICAL' ? 'critical' : null;
+    const lvl = h('span', {class: 'lvl'});
+    if (status) lvl.append(ico(status));
+    lvl.append(h('span', {text: tr('lvl_' + e.level) === 'lvl_' + e.level ? e.level : tr('lvl_' + e.level)}));
+    ol.append(h('li', null, h('time', {text: stamp(e.t)}), lvl, h('span', {class: 'msg', text: e.text})));
+  }
+}
+
+function render() {
+  if (!S) return;
+  applyStatic();
+  const steps = [renderMeta, renderKpis, renderCadence, renderRtt, renderHealth, renderFilters,
+    renderRps, renderQuota, renderAlerts, renderStages, renderApi, renderEvents];
+  for (const step of steps) {
+    try { step(); } catch (err) { console.error(step.name, err); }
+  }
+}
+
+// --- data -------------------------------------------------------------------------
+function banner(text, status) {
+  const el = $('banner');
+  if (!text) { el.hidden = true; el.textContent = ''; return; }
+  el.replaceChildren(ico(status), h('span', {text}));
+  el.hidden = false;
+}
+
+async function refresh() {
+  if (inflight || signedOut) return;
+  inflight = true;
+  const main = $('main');
+  const slow = setTimeout(() => main.classList.add('stale'), 600);
+  try {
+    const resp = await fetch('/api/state?range=' + range, {cache: 'no-store', headers: {Accept: 'application/json'}});
+    if (resp.status === 401) {
+      signedOut = true;
+      main.classList.add('stale');
+      banner(tr('b_signed_out'), 'critical');
+      return;
+    }
+    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+    S = await resp.json();
+    lastOk = Date.now();
+    banner(null);
+    main.classList.remove('stale');
+    render();
+  } catch (err) {
+    main.classList.add('stale');
+    banner(S ? tr('b_offline', {d: dur((Date.now() - lastOk) / 1000)}) : tr('b_offline_first'), 'warning');
+  } finally {
+    clearTimeout(slow);
+    inflight = false;
+  }
+}
+
+// --- controls ---------------------------------------------------------------------
+for (const b of document.querySelectorAll('[data-lang]')) {
+  b.addEventListener('click', () => { lang = b.dataset.lang; store.set('dash.lang', lang); applyStatic(); render(); });
+}
+for (const b of document.querySelectorAll('[data-range]')) {
+  b.addEventListener('click', () => { range = Number(b.dataset.range); store.set('dash.range', String(range)); applyStatic(); refresh(); });
+}
+const savedTheme = store.get('dash.theme');
+if (savedTheme === 'dark' || savedTheme === 'light') document.documentElement.dataset.theme = savedTheme;
+$('theme').addEventListener('click', () => {
+  const now = document.documentElement.dataset.theme || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+  const next = now === 'dark' ? 'light' : 'dark';
+  document.documentElement.dataset.theme = next;
+  store.set('dash.theme', next);
+});
+let resizeQueued = false;
+const ro = new ResizeObserver(() => {
+  if (resizeQueued) return;
+  resizeQueued = true;
+  requestAnimationFrame(() => {
+    resizeQueued = false;
+    if (S) { charts.rps.draw(); charts.quota.draw(); charts.alerts.draw(); }
+  });
+});
+for (const p of document.querySelectorAll('.plot')) ro.observe(p);
+window.addEventListener('scroll', () => tip.hide(), {passive: true});
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') refresh(); });
+setInterval(() => { if (document.visibilityState === 'visible') refresh(); }, 5000);
+applyStatic();
+refresh();
+})();
+</script>
+</body>
+</html>
