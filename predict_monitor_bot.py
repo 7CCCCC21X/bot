@@ -106,9 +106,12 @@ def _env_float(name: str, default: float) -> float:
 #   POLL_INTERVAL_MIN  fastest cadence — what a fleet small enough for the
 #                      request budget gets.
 #   POLL_BUDGET_RPS    /v1/orders/matches requests per second that polling
-#                      may spend across all wallets. The default is half of a
-#                      240 req/s API key: 120 wallets or fewer are polled
-#                      every second, 240 every 2 s, 480 every 4 s.
+#                      may spend across all wallets: with the default, 120
+#                      wallets or fewer are polled every second, 240 every
+#                      2 s, 480 every 4 s. It is an upper bound: when the API
+#                      reports its own quota in the rate-limit headers and
+#                      that allows less, polling keeps to what the quota
+#                      allows (see RL_MIN_REMAINING_PCT).
 #   POLL_INTERVAL      the cautious cadence (the classic fixed 2 s). After an
 #                      HTTP 429 from the API nothing is polled faster than
 #                      this for POLL_FAST_COOLDOWN_S. When the next 429
@@ -283,11 +286,19 @@ try:
     )
 except ValueError:
     POSITIONS_POLL_INTERVAL_S = 0.0 if POSITION_CARDS else 12.0
-# Adaptive throttle. When predict.fun reports the remaining per-minute quota
-# in rate-limit response headers, the poll loop pauses once the remaining
-# budget drops below this percentage of the window limit (until the window
-# resets) instead of running into 429s and per-wallet backoff. 0 disables
-# the pre-emptive pause; 429 handling stays in place regardless.
+# The API's own request quota. predict.fun reports it in rate-limit response
+# headers — so many requests per window (a minute), how many are left and
+# when the window ends — and this is the share of every window that is left
+# unused. Fill polling is spread evenly over what the rest allows: a budget
+# (POLL_BUDGET_RPS) larger than the quota would otherwise use it up in the
+# first part of every window and leave the wallets unpolled for the rest of
+# it, and every fill from those seconds would be reported that much later.
+# Should less than a quarter of the reserve be left before a window ends
+# anyway (something else used the key), polling sits the rest of it out
+# instead of running into 429s and the per-wallet backoff. When the headers
+# do not say when the window ends, that pause is all there is, and it starts
+# at the full reserve. 0 ignores the headers; 429 handling stays in place
+# regardless.
 try:
     RL_MIN_REMAINING_PCT = max(
         0.0, min(90.0, float(os.environ.get("RL_MIN_REMAINING_PCT", "10") or 10))
@@ -740,8 +751,25 @@ I18N = {
         "speedtest_cadence": (
             "<b>📡 Polling now</b>\n"
             "{wallets} wallets · each checked for fills every {interval}s · "
-            "≈{rate} API requests/s in total\n"
+            "≈{rate} API requests/s in total ({fills} of them for fills)\n"
             "Settings: minimum interval {floor}s · fills budget {budget} req/s"
+        ),
+        "speedtest_quota": (
+            "\nAPI quota (from its response headers): {limit} fills requests "
+            "per {window}s ≈ {rps} req/s; {remaining} left in this window"
+        ),
+        "speedtest_quota_shared": (
+            "; about {other} req/s of it go to other requests on the same "
+            "counter"
+        ),
+        "speedtest_quota_fitted": (
+            "\n⚠️ The budget of {budget} req/s is more than that allows: "
+            "polling is spread evenly at <b>{eff} req/s</b> ({pct}% of every "
+            "window is left unused as a reserve)."
+        ),
+        "speedtest_quota_pauses": (
+            "\n⚠️ Polling sat out the rest of a quota window {count}× in the "
+            "last 30 min ({seconds}s in all)."
         ),
         "speedtest_cadence_tuned": (
             "\n(set with /speedtest — the environment says {floor}s / "
@@ -771,6 +799,16 @@ I18N = {
             "{count} of {total} cards went out without the holdings line "
             "(positions took longer than {wait}s)."
         ),
+        "speedtest_pipe_late": (
+            "⚠️ {count} of them were seen late — the wallet had not been "
+            "checked for a while: {reasons}. On-chain → delivered for these: "
+            "p50 {p50}, longest {max} (they are part of the total)."
+        ),
+        "speedtest_late_quota": "{n} while polling sat out a quota window",
+        "speedtest_late_backoff": "{n} during a 429 backoff",
+        "speedtest_late_own": "{n} on wallets with a longer interval of their own",
+        "speedtest_late_test": "{n} during a quota test",
+        "speedtest_late_other": "{n} after failed or slow requests",
         "speedtest_pipe_none": (
             "<b>🔔 Alert timing</b>\n"
             "No new fill since the bot started — the breakdown appears "
@@ -783,6 +821,12 @@ I18N = {
             "<b>🚦 Quota test</b>: not run. It steps the request rate up to "
             "{top} req/s, one second per step (about {seconds}s, polling "
             "paused meanwhile), and shows where the API starts answering 429."
+        ),
+        "speedtest_ramp_known": (
+            "<b>🚦 Quota test</b>: not run, and not needed — the API states "
+            "its quota in the response headers and polling keeps to it. "
+            "(/speedtest full still runs it: it shows what a one-second "
+            "burst gets away with, not what can be kept up.)"
         ),
         "speedtest_ramp_clean": "✅ No 429 up to {rate} req/s.",
         "speedtest_ramp_hit": (
@@ -804,6 +848,25 @@ I18N = {
             "⚠️ Too many failed requests at {rate} req/s (not 429s): the API "
             "or this host's network did not keep up. That says nothing about "
             "the quota."
+        ),
+        "speedtest_feed_ok": (
+            "<b>🛰 Fills of all wallets in one request</b>: the API serves "
+            "them — {count} per request, spanning the last {span} (≈{rate} "
+            "fills/s on the whole platform), the newest {age} old."
+        ),
+        "speedtest_feed_thin": (
+            "<b>🛰 Fills of all wallets in one request</b>: the API serves "
+            "them ({count} returned)."
+        ),
+        "speedtest_feed_watched": " {n} of them are of watched wallets.",
+        "speedtest_feed_unused": (
+            " (Not used yet: one such request a second could tell which "
+            "wallets have a new fill, however many are watched.)"
+        ),
+        "speedtest_feed_no": (
+            "<b>🛰 Fills of all wallets in one request</b>: the API does not "
+            "serve them ({status}) — fills can only be asked for wallet by "
+            "wallet."
         ),
         "speedtest_rec_title": "<b>✅ Recommendation</b>",
         "speedtest_rec_no_data": "Not enough measurements yet.",
@@ -833,6 +896,23 @@ I18N = {
             " A higher budget needs a quota test that proves a higher rate: "
             "/speedtest full &lt;max req/s&gt;."
         ),
+        "speedtest_rec_budget_room": (
+            " The API's quota has room for more (about {cap} req/s): "
+            "/speedtest set {floor} {budget} uses it."
+        ),
+        "speedtest_rec_quota_bound": (
+            "• The interval is set by the API's quota ({wallets} wallets ÷ "
+            "{rate} req/s): {limit} fills requests per {window}s, {pct}% of "
+            "them kept in reserve. Only a higher quota from Predict, or "
+            "fewer wallets, makes it shorter — a higher budget does not."
+        ),
+        "speedtest_hint_quota_pauses": (
+            "• Polling keeps using up the API's quota and then sits out the "
+            "rest of the window, which delays alerts by that long. The "
+            "budget is more than the API allows: lower it step by step with "
+            "<code>/speedtest set {floor} &lt;budget&gt;</code> until this "
+            "stops."
+        ),
         "speedtest_hint_429": (
             "• There were 429s during normal polling: run the quota test to "
             "see what the API really allows."
@@ -861,7 +941,9 @@ I18N = {
         ),
         "speedtest_hint_tg_far": (
             "• A Telegram round trip takes {ms} ms. The Bot API is served "
-            "from Europe (Amsterdam); a host closer to it delivers sooner."
+            "from Europe (Amsterdam); a host closer to it delivers sooner — "
+            "if it is not that much further from the Predict API, which an "
+            "alert needs two or three round trips to."
         ),
         "speedtest_hint_concurrency": (
             "• POLL_CONCURRENCY={value} carries only about {rate} fills "
@@ -874,6 +956,10 @@ I18N = {
         "speedtest_applied": (
             "✅ Applied: minimum interval {floor}s, fills budget {budget} "
             "req/s. In effect within a second, kept across restarts."
+        ),
+        "speedtest_applied_quota": (
+            " The API's quota only has room for about {eff} req/s, though: "
+            "that is what polling uses."
         ),
         "speedtest_reset_done": (
             "↩️ Back to the environment's settings: minimum interval "
@@ -1420,8 +1506,21 @@ I18N = {
         "speedtest_cadence": (
             "<b>📡 当前轮询</b>\n"
             "{wallets} 个钱包 · 每个钱包每 {interval} 秒查一次成交 · "
-            "全部 API 请求约 {rate} 次/秒\n"
+            "全部 API 请求约 {rate} 次/秒（其中成交查询 {fills}）\n"
             "设置：最小间隔 {floor} 秒 · 成交查询预算 {budget} 次/秒"
+        ),
+        "speedtest_quota": (
+            "\nAPI 限额（来自响应头）：成交查询每 {window} 秒 {limit} 次"
+            " ≈ {rps} 次/秒；本窗口还剩 {remaining} 次"
+        ),
+        "speedtest_quota_shared": "；同一计数器上的其他请求约占 {other} 次/秒",
+        "speedtest_quota_fitted": (
+            "\n⚠️ 预算 {budget} 次/秒超出了这个限额："
+            "已自动按 <b>{eff} 次/秒</b>均匀轮询（每个窗口留 {pct}% 不用，作为余量）。"
+        ),
+        "speedtest_quota_pauses": (
+            "\n⚠️ 最近 30 分钟有 {count} 次因额度用尽而暂停轮询到窗口结束"
+            "（共 {seconds} 秒）。"
         ),
         "speedtest_cadence_tuned": (
             "\n（已用 /speedtest 调整；环境变量原值 {floor} 秒 / {budget} 次/秒）"
@@ -1444,6 +1543,15 @@ I18N = {
         "speedtest_pipe_noholdings": (
             "其中 {count}/{total} 张卡片没带持仓行（持仓接口超过 {wait} 秒未返回）。"
         ),
+        "speedtest_pipe_late": (
+            "⚠️ 其中 {count} 笔发现得晚（钱包有一阵子没被查询）：{reasons}。"
+            "这些成交从链上到送达 p50 {p50}、最长 {max}，已计入“合计”。"
+        ),
+        "speedtest_late_quota": "额度用尽暂停期间 {n} 笔",
+        "speedtest_late_backoff": "429 退避期间 {n} 笔",
+        "speedtest_late_own": "钱包自定义了更长间隔 {n} 笔",
+        "speedtest_late_test": "限额压测期间 {n} 笔",
+        "speedtest_late_other": "请求失败或过慢之后 {n} 笔",
         "speedtest_pipe_none": (
             "<b>🔔 提醒耗时</b>\n"
             "机器人启动后还没有发现新成交，出现第一笔后这里会显示各环节耗时。"
@@ -1453,6 +1561,11 @@ I18N = {
             "<b>🚦 限额压测</b>：未运行。会逐档加压到 {top} 次/秒"
             "（每档 1 秒，共约 {seconds} 秒，期间暂停轮询），"
             "找出 API 从哪一档开始返回 429。"
+        ),
+        "speedtest_ramp_known": (
+            "<b>🚦 限额压测</b>：未运行，也不需要——API 已在响应头里给出限额，"
+            "轮询会自动按它来。（/speedtest full 仍可运行："
+            "它测的是 1 秒内的突发，不代表能长期维持的速率。）"
         ),
         "speedtest_ramp_clean": "✅ 一直到 {rate} 次/秒都没有 429。",
         "speedtest_ramp_hit": (
@@ -1471,6 +1584,22 @@ I18N = {
         "speedtest_ramp_errors": (
             "⚠️ {rate} 次/秒这一档失败请求过多（不是 429）："
             "API 或本机网络跟不上，这不能说明限额。"
+        ),
+        "speedtest_feed_ok": (
+            "<b>🛰 一次请求取全站成交</b>：API 支持——每次 {count} 笔，"
+            "覆盖最近 {span}（全站约 {rate} 笔/秒），最新一笔在 {age} 前。"
+        ),
+        "speedtest_feed_thin": (
+            "<b>🛰 一次请求取全站成交</b>：API 支持（返回 {count} 笔）。"
+        ),
+        "speedtest_feed_watched": "其中 {n} 笔属于已监控的钱包。",
+        "speedtest_feed_unused": (
+            "（目前尚未使用：有了它，每秒一次这样的请求就能知道哪些钱包有新成交，"
+            "不受监控钱包数量影响。）"
+        ),
+        "speedtest_feed_no": (
+            "<b>🛰 一次请求取全站成交</b>：API 不支持（{status}）——"
+            "只能按钱包逐个查询。"
         ),
         "speedtest_rec_title": "<b>✅ 建议</b>",
         "speedtest_rec_no_data": "测量数据还不够。",
@@ -1498,6 +1627,20 @@ I18N = {
             "要提高预算，需先用压测证明更高的速率可行："
             "/speedtest full &lt;最高次/秒&gt;。"
         ),
+        "speedtest_rec_budget_room": (
+            "API 限额还有余量（成交查询约可到 {cap} 次/秒）："
+            "/speedtest set {floor} {budget} 即可用上。"
+        ),
+        "speedtest_rec_quota_bound": (
+            "• 该间隔由 API 限额决定（{wallets} 个钱包 ÷ {rate} 次/秒）："
+            "成交查询每 {window} 秒 {limit} 次，其中 {pct}% 留作余量。"
+            "想更快只能向 Predict 申请更高的限额，或减少监控的钱包——调高预算没有用。"
+        ),
+        "speedtest_hint_quota_pauses": (
+            "• 轮询反复把 API 额度用尽，然后暂停到窗口结束，提醒会因此晚到同样长的时间。"
+            "预算高于 API 实际允许的速率：请用 "
+            "<code>/speedtest set {floor} &lt;预算&gt;</code> 逐步调低，直到不再暂停。"
+        ),
         "speedtest_hint_429": (
             "• 正常轮询中出现过 429：建议跑一次限额压测，确认 API 实际允许多少。"
         ),
@@ -1521,7 +1664,8 @@ I18N = {
         ),
         "speedtest_hint_tg_far": (
             "• Telegram 往返要 {ms} ms。Bot API 服务器在欧洲（阿姆斯特丹），"
-            "离它近的服务器推送更快。"
+            "离它近的服务器推送更快——前提是到 Predict API 的往返不会因此慢更多"
+            "（一条提醒要走 2～3 次 API 往返，只走 1 次 Telegram）。"
         ),
         "speedtest_hint_concurrency": (
             "• POLL_CONCURRENCY={value} 在当前往返耗时下大约只能支撑 "
@@ -1534,6 +1678,9 @@ I18N = {
         "speedtest_applied": (
             "✅ 已应用：最小间隔 {floor} 秒，成交查询预算 {budget} 次/秒。"
             "1 秒内生效，重启后保留。"
+        ),
+        "speedtest_applied_quota": (
+            "不过 API 限额只允许约 {eff} 次/秒，轮询实际按这个速率进行。"
         ),
         "speedtest_reset_done": (
             "↩️ 已恢复环境变量的设置：最小间隔 {floor} 秒，"
@@ -2459,6 +2606,9 @@ def save_poll_tuning(interval_min: float | None, budget_rps: float | None) -> No
     # and not minutes later. If the API still objects, the next 429 starts a
     # new hold.
     _fast_hold.update(until=0.0, length=POLL_FAST_COOLDOWN_S)
+    # What /speedtest shows about the time of alerts is about the cadence
+    # they were sent under: start over with the new one.
+    alert_traces.clear()
     db_save_settings(
         {
             "poll_interval_min": None if interval_min is None else f"{POLL_INTERVAL_MIN:g}",
@@ -2765,13 +2915,16 @@ def api_counts(endpoint: str, window_s: float, now: float | None = None) -> dict
     return out
 
 
-def api_request_rate(now: float | None = None) -> float:
-    """Requests per second sent to the API over the last full minute (the
-    current one when it is the only one with traffic)."""
+def api_request_rate(now: float | None = None, endpoint: str | None = None) -> float:
+    """Requests per second sent to the API (to ``endpoint`` only, when given)
+    over the last full minute (the current one when it is the only one with
+    traffic)."""
     now = time.time() if now is None else now
     minute = int(now // 60)
     last_full = current = 0
-    for bucket in api_stats.values():
+    for name, bucket in api_stats.items():
+        if endpoint is not None and name != endpoint:
+            continue
         for m, counts in bucket:
             if m == minute - 1:
                 last_full += sum(counts.values())
@@ -2788,13 +2941,29 @@ def poll_fast_hold_s(now: float | None = None) -> float:
     return max(0.0, _fast_hold["until"] - now)
 
 
-def poll_interval_for(addresses: int, now: float | None = None) -> float:
+def fills_budget(now: float | None = None) -> float:
+    """/v1/orders/matches requests per second polling may plan with right
+    now: POLL_BUDGET_RPS, or what the API's own quota leaves room for when
+    that is less (see quota_allows)."""
+    budget = POLL_BUDGET_RPS
+    allowed = quota_allows("matches", now)
+    if allowed is not None and allowed < budget:
+        budget = max(allowed, QUOTA_MIN_RPS)
+    return budget
+
+
+def poll_interval_for(
+    addresses: int, now: float | None = None, budget: float | None = None
+) -> float:
     """Seconds between two fill polls of the same address for a fleet of
-    ``addresses`` unique wallets (see POLL_INTERVAL_MIN / POLL_BUDGET_RPS)."""
+    ``addresses`` unique wallets (see POLL_INTERVAL_MIN / POLL_BUDGET_RPS).
+    ``budget``: the fills budget to plan with instead of ``fills_budget``."""
     floor = POLL_INTERVAL_MIN
     if poll_fast_hold_s(now) > 0:
         floor = max(floor, POLL_INTERVAL)
-    return max(floor, addresses / POLL_BUDGET_RPS)
+    if budget is None:
+        budget = fills_budget(now)
+    return max(floor, addresses / budget)
 
 
 # Token bucket behind POSITIONS_BUDGET_RPS: [tokens, monotonic time of the
@@ -2902,6 +3071,9 @@ def _positions_charge(requests: float = 1.0) -> None:
 # What the poll loop is doing right now (shown by /settings and /apistatus):
 # the effective per-address interval and how many unique addresses it polls.
 poll_state: dict = {"interval": POLL_INTERVAL_MIN, "addresses": 0}
+# The fills budget it plans with (req/s): POLL_BUDGET_RPS unless the API's
+# quota allows less (see fills_budget).
+poll_budget_now: list[float] = [POLL_BUDGET_RPS]
 
 
 class PollClock:
@@ -2960,6 +3132,49 @@ _RL_REMAINING_HEADERS = (
     "x-rate-limit-remaining",
 )
 _RL_RESET_HEADERS = ("x-ratelimit-reset", "ratelimit-reset", "x-rate-limit-reset")
+# The same per endpoint ("matches", "positions", "markets" — the API counts
+# each of them on its own), with what it takes to keep polling within it:
+#   limit, remaining  as reported; ``remaining`` is the lowest of the window
+#   reset_at     when the current window ends (epoch seconds; the earliest of
+#                the window's readings, because a header in whole seconds is
+#                up to a second late) — None when the headers don't say
+#   end_lo       the earliest it can end, going by the same readings
+#   confirmed    a second answer, asked for after the window was seen open,
+#                agreed with it; until then nothing is planned with it
+#   seen_at      when the last reading arrived
+#   window_s     how long a window is: taken where one was seen to open
+#   window_new   the same for the current window, until it is confirmed
+#   count        readings used for this endpoint
+#   mark         (time, remaining, count) at the start of the current window
+#   other_rps    requests per second that somebody else made against the
+#                same counter during the last window: other endpoints if
+#                they share one after all, another program using the key
+#   early        answers in a row that contradict the current window (see
+#                _note_quota)
+#   distrust_until  the reset header has turned out not to be a time in
+#                seconds and is left alone until then
+api_quota: dict[str, dict] = {}
+# Polling never plans with less than this many requests per second, however
+# little the quota leaves.
+QUOTA_MIN_RPS = 0.05
+# A reading older than this says nothing about the quota any more.
+QUOTA_STALE_S = 600.0
+# The longest window polling is fitted to. A reset header that claims more
+# is in another unit (milliseconds, say) or about something else.
+QUOTA_MAX_WINDOW_S = 3600.0
+# With less than this left of a window, its rest is not planned again: a
+# request more or less would swing the rate.
+QUOTA_GUARD_MIN_S = 2.0
+# How far off the end of a window can be, either way, when it is worked out
+# from one answer: the header is in whole seconds, rounded up or down.
+QUOTA_END_SLACK_S = 2.0
+# Answers in a row that contradict the window polling goes by before the
+# reset header is taken to be no time in seconds, and for how long it is
+# then left alone.
+QUOTA_DISTRUST_AFTER = 8
+QUOTA_DISTRUST_S = 600.0
+# When polling sat out the rest of a window: (epoch seconds, seconds).
+quota_pauses: deque = deque(maxlen=400)
 
 
 def _first_header(headers, names) -> tuple[str | None, str | None]:
@@ -2970,8 +3185,142 @@ def _first_header(headers, names) -> tuple[str | None, str | None]:
     return None, None
 
 
-def _note_rate_limit_headers(headers) -> None:
-    """Record limit / remaining / reset from a response's rate-limit headers.
+def _note_quota(
+    endpoint: str,
+    limit: int,
+    remaining: int,
+    reset_at: float | None,
+    now: float,
+    took: float = 0.0,
+) -> None:
+    """Keep ``api_quota`` up to date with one answer's rate-limit headers
+    (``took``: seconds from sending the request to this answer).
+
+    The quota is counted in windows. An answer was produced somewhere between
+    its request and now, so it places the end of its window to within a few
+    seconds — less exactly the longer it took. One whose window must end
+    after the window being tracked opens a new one; one whose window ended
+    before it is a late answer from the window before and is left out. When
+    answers that were asked for after the window was seen open keep naming an
+    earlier end, the header is no time in seconds (or the quota is not
+    counted in fixed windows): it is then left alone for a while.
+    """
+    if limit <= 0:
+        return
+    took = max(0.0, took)
+    if reset_at is not None and not (0.0 < reset_at - now <= QUOTA_MAX_WINDOW_S):
+        reset_at = None
+    q = api_quota.get(endpoint)
+    if q is not None and (
+        q["limit"] != limit
+        # The clock was set back.
+        or now < q["seen_at"] - 5.0
+        # The header that named the end of the windows is gone.
+        or (reset_at is None and q["reset_at"] is not None and now - q["seen_at"] > 120.0)
+    ):
+        q = None
+    first = q is None
+    if first:
+        q = api_quota[endpoint] = {
+            "limit": limit,
+            "remaining": remaining,
+            "reset_at": None,
+            "end_lo": None,
+            "confirmed": False,
+            "seen_at": now,
+            "window_s": None,
+            "window_new": None,
+            "count": 0,
+            "mark": (now, remaining, 0),
+            "other_rps": 0.0,
+            "early": 0,
+            "distrust_until": 0.0,
+        }
+    if now < q["distrust_until"]:
+        reset_at = None
+    sent = now - took
+    known = q["reset_at"]
+    slack = QUOTA_END_SLACK_S
+    if first:
+        new_window = True
+    elif known is None:
+        # No end of the window to go by so far: an answer that names one
+        # starts over, and so does the counter jumping back up.
+        new_window = reset_at is not None or (
+            remaining > q["remaining"] + max(5, limit // 5)
+        )
+    elif reset_at is None:
+        if q["confirmed"]:
+            # Nothing to place this answer with (the last moment of a window
+            # can read "0 seconds").
+            return
+        # The end one answer named was never confirmed, and this one names
+        # none: go without.
+        q["reset_at"] = q["end_lo"] = q["window_new"] = None
+        new_window = remaining > q["remaining"] + max(5, limit // 5)
+    elif sent >= known + slack or reset_at - took - slack > known + slack:
+        new_window = True
+    elif reset_at + slack < q["end_lo"]:
+        if sent > q["mark"][0]:
+            # Asked for after this window was seen open, and still about an
+            # earlier end: no late answer.
+            q["early"] += 1
+            if q["early"] >= QUOTA_DISTRUST_AFTER:
+                q["early"] = 0
+                q["distrust_until"] = now + QUOTA_DISTRUST_S
+                q["reset_at"] = q["end_lo"] = None
+                q["window_s"] = q["window_new"] = None
+                q["confirmed"] = False
+                logger.warning(
+                    "The rate-limit reset header of %s does not tell when its "
+                    "window ends; polling is not fitted to that quota",
+                    endpoint,
+                )
+        return
+    else:
+        new_window = False
+    q["early"] = 0
+    if new_window:
+        if not first:
+            since, left_then, count_then = q["mark"]
+            span = q["seen_at"] - since
+            if span >= 10.0:
+                # What the counter lost over the window, less our own
+                # requests, is somebody else's.
+                ours = q["count"] - count_then
+                q["other_rps"] = max(0.0, left_then - q["remaining"] - ours) / span
+        q["count"] += 1
+        q["remaining"] = remaining
+        q["reset_at"] = reset_at
+        q["end_lo"] = None if reset_at is None else reset_at - took - slack
+        q["mark"] = (now, remaining, q["count"])
+        q["confirmed"] = False
+        # Seen from (nearly) its first request on: that long is a window.
+        q["window_new"] = (
+            reset_at - now
+            if reset_at is not None and limit - remaining <= max(20, limit // 50)
+            else None
+        )
+    else:
+        # Answers arrive out of order; the counter only goes down.
+        q["count"] += 1
+        q["remaining"] = min(q["remaining"], remaining)
+        if reset_at is not None:
+            q["reset_at"] = min(known, reset_at)
+            q["end_lo"] = max(q["end_lo"], reset_at - took - slack)
+            if not q["confirmed"] and sent > q["mark"][0]:
+                q["confirmed"] = True
+                if q["window_new"]:
+                    q["window_s"] = q["window_new"]
+    q["seen_at"] = now
+
+
+def _note_rate_limit_headers(
+    headers, endpoint: str | None = None, started: float | None = None
+) -> None:
+    """Record limit / remaining / reset from a response's rate-limit headers
+    (for ``endpoint``, when given, also in ``api_quota``; ``started``: the
+    monotonic time at which the request was sent).
 
     Tolerates the usual spellings and both "seconds until reset" and
     "epoch seconds/ms" reset formats. A response without any such header is
@@ -2985,24 +3334,34 @@ def _note_rate_limit_headers(headers) -> None:
             return
         now = time.time()
         st = rate_limit_state
+        limit = remaining = None
         if limit_raw is not None:
             try:
-                st["limit"] = int(float(limit_raw))
+                limit = st["limit"] = int(float(limit_raw))
             except ValueError:
                 pass
         if remaining_raw is not None:
             try:
-                st["remaining"] = int(float(remaining_raw))
+                remaining = st["remaining"] = int(float(remaining_raw))
             except ValueError:
                 pass
+        reset_at: float | None = None
         if reset_raw is not None:
-            reset_at: float | None = None
             try:
                 v = float(reset_raw)
                 if v > 1e12:          # epoch milliseconds
-                    reset_at = v / 1000.0
-                elif v > 1e9:         # epoch seconds
+                    v /= 1000.0
+                if v > 1e9:           # epoch seconds
+                    # By the server's own clock where it shows one (the Date
+                    # header): this host's may be off by more than a window
+                    # has seconds to spare.
                     reset_at = v
+                    try:
+                        served = parsedate_to_datetime(headers.get("Date")).timestamp()
+                        if abs(served - now) < 86400:
+                            reset_at = now + (v - served)
+                    except (TypeError, ValueError):
+                        pass
                 else:                 # seconds until reset
                     reset_at = now + v
             except ValueError:
@@ -3012,6 +3371,9 @@ def _note_rate_limit_headers(headers) -> None:
             if reset_at is not None:
                 st["reset_at"] = reset_at
         st["seen_at"] = now
+        if endpoint is not None and limit is not None and remaining is not None:
+            took = 0.0 if started is None else time.monotonic() - started
+            _note_quota(endpoint, limit, remaining, reset_at, now, took)
         if not st["logged"]:
             st["logged"] = True
             names = [
@@ -3029,29 +3391,103 @@ def _note_rate_limit_headers(headers) -> None:
         pass
 
 
-def _rate_limit_pause_s(now: float | None = None) -> float:
-    """Seconds a wallet's poll loop should wait before its next poll so the
-    API's remaining quota isn't burned to zero. 0 when the budget is healthy,
-    the headers are unknown, or the last reading is stale."""
+def quota_sustained(endpoint: str, now: float | None = None) -> float | None:
+    """Requests per second ``endpoint``'s quota allows window after window:
+    a window's worth less the reserve (RL_MIN_REMAINING_PCT), spread over a
+    window, less what somebody else takes from the same counter. None until
+    the length of a window is known."""
+    if RL_MIN_REMAINING_PCT <= 0:
+        return None
+    q = api_quota.get(endpoint)
+    if q is None or not q["window_s"]:
+        return None
+    now = time.time() if now is None else now
+    if now - q["seen_at"] > QUOTA_STALE_S:
+        return None
+    keep = q["limit"] * RL_MIN_REMAINING_PCT / 100.0
+    return max(0.0, (q["limit"] - keep) / q["window_s"] - q["other_rps"])
+
+
+def quota_allows(endpoint: str, now: float | None = None) -> float | None:
+    """Requests per second the API's quota leaves room for on ``endpoint``
+    right now: what it allows in the long run (quota_sustained), or — when
+    less — what is left of the current window, spread over the time until it
+    ends. Something that used the quota up early (the bot's own start in the
+    middle of a window, a /speedtest quota test, another program on the same
+    key) then slows polling down for the rest of that window instead of
+    stopping it. None when the headers do not say enough."""
+    if RL_MIN_REMAINING_PCT <= 0:
+        return None
+    q = api_quota.get(endpoint)
+    if q is None:
+        return None
+    now = time.time() if now is None else now
+    if now - q["seen_at"] > QUOTA_STALE_S:
+        return None
+    allowed = quota_sustained(endpoint, now)
+    reset_at = q["reset_at"]
+    if reset_at is None or not q["confirmed"]:
+        return allowed
+    left = reset_at - now
+    keep = q["limit"] * RL_MIN_REMAINING_PCT / 100.0
+    rest = None
+    if left >= QUOTA_GUARD_MIN_S:
+        rest = max(0.0, (q["remaining"] - keep) / left - q["other_rps"])
+    elif left > 0 and q["remaining"] <= keep:
+        # The last moments of a window that has nothing to spare.
+        rest = 0.0
+    if rest is not None:
+        allowed = rest if allowed is None else min(allowed, rest)
+    return allowed
+
+
+def _rate_limit_pause_s(
+    now: float | None = None, endpoint: str | None = None, reserve: float = 1.0
+) -> float:
+    """Seconds to stay off the API so that its remaining quota isn't burned
+    to zero: the time until the window ends, once less than ``reserve`` times
+    RL_MIN_REMAINING_PCT percent of it is left. ``endpoint``: go by that
+    endpoint's own counter (0 while there is no reading of it) instead of the
+    latest reading of any. 0 when enough is left, the headers are unknown,
+    the last reading is stale, or it is from a window that is over."""
     if RL_MIN_REMAINING_PCT <= 0:
         return 0.0
-    st = rate_limit_state
+    if endpoint is None:
+        st = rate_limit_state
+    else:
+        st = api_quota.get(endpoint)
+        if st is None:
+            return 0.0
     limit, remaining = st.get("limit"), st.get("remaining")
     if not limit or remaining is None:
         return 0.0
     now = time.time() if now is None else now
-    if now - float(st.get("seen_at") or 0.0) > 120:
+    seen_at = float(st.get("seen_at") or 0.0)
+    if now - seen_at > 120:
         return 0.0
-    if remaining >= limit * RL_MIN_REMAINING_PCT / 100.0:
+    if remaining >= limit * RL_MIN_REMAINING_PCT / 100.0 * reserve:
         return 0.0
-    reset_at = st.get("reset_at")
+    # (An endpoint's window counts once it is confirmed, see _note_quota.)
+    reset_at = st.get("reset_at") if st.get("confirmed", True) else None
     if reset_at is not None and reset_at > now:
         wait = reset_at - now
+    elif reset_at is not None and seen_at < reset_at:
+        # That window is over; the next one starts full.
+        return 0.0
     else:
-        # Reset time unknown or already passed but remaining still low:
-        # a short breather is enough for a fresh reading to arrive.
+        # No telling when the window ends: a short breather is enough for a
+        # fresh reading to arrive.
         wait = 5.0
     return max(0.0, min(wait, 60.0))
+
+
+def fills_quota_pause_s(now: float | None = None) -> float:
+    """Seconds fill polling should sit out for the API's quota (see
+    RL_MIN_REMAINING_PCT): none while the cadence is fitted to the quota and
+    that works out, the rest of the window otherwise."""
+    q = api_quota.get("matches")
+    fitted = q is not None and q["reset_at"] is not None and q["confirmed"]
+    return _rate_limit_pause_s(now, "matches", 0.25 if fitted else 1.0)
 
 
 def _parse_retry_after(value: str | None) -> float | None:
@@ -3112,7 +3548,7 @@ async def fetch_positions(
                 headers=_headers(),
                 timeout=aiohttp.ClientTimeout(total=15),
             ) as resp:
-                _note_rate_limit_headers(resp.headers)
+                _note_rate_limit_headers(resp.headers, "positions", started)
                 if resp.status == 200:
                     _record_api("positions", "ok", started)
                     data = await resp.json()
@@ -3296,7 +3732,7 @@ async def _refresh_market(session: aiohttp.ClientSession, key: str) -> dict:
                 headers=_headers(),
                 timeout=aiohttp.ClientTimeout(total=10),
             ) as resp:
-                _note_rate_limit_headers(resp.headers)
+                _note_rate_limit_headers(resp.headers, "markets", started)
                 if resp.status == 200:
                     _record_api("markets", "ok", started)
                     data = await resp.json()
@@ -3443,7 +3879,7 @@ async def fetch_order_matches(
             headers=_headers(),
             timeout=aiohttp.ClientTimeout(total=12),
         ) as resp:
-            _note_rate_limit_headers(resp.headers)
+            _note_rate_limit_headers(resp.headers, "matches", started)
             if resp.status == 200:
                 _record_api("matches", "ok", started)
                 data = await resp.json()
@@ -3533,6 +3969,8 @@ async def _speedtest_probe(
             timeout=aiohttp.ClientTimeout(total=timeout_s),
         ) as resp:
             elapsed_ms = (time.monotonic() - started) * 1000.0
+            # (They do count against the API's quota, like any request.)
+            _note_rate_limit_headers(resp.headers, endpoint, started)
             if resp.status == 200:
                 # Drain the body so the connection can be reused.
                 await resp.read()
@@ -6249,7 +6687,52 @@ async def cmd_apistatus(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         f"market cache {MARKET_CACHE_TTL_S:g}s / {MARKET_CACHE_ALERT_TTL_S:g}s with alert"
     )
     st = rate_limit_state
-    if st.get("limit") and st.get("remaining") is not None:
+    if api_quota:
+        for endpoint in ("matches", "positions", "markets"):
+            quota = api_quota.get(endpoint)
+            if quota is None:
+                continue
+            age = int(now - quota["seen_at"])
+            reset_at = quota["reset_at"]
+            window_txt = (
+                f" per {quota['window_s']:.0f}s" if quota["window_s"] else ""
+            )
+            reset_txt = (
+                f", resets in {int(reset_at - now)}s"
+                if reset_at and reset_at > now
+                else ""
+            )
+            other_txt = (
+                f", others use {quota['other_rps']:.0f} req/s of it"
+                if quota["other_rps"] >= 1.0
+                else ""
+            )
+            distrust_txt = (
+                ", its reset header is not a time in seconds"
+                if quota["distrust_until"] > now
+                else ""
+            )
+            lines.append(
+                f"API quota {endpoint}: {quota['remaining']}/{quota['limit']}"
+                f"{window_txt} left ({age}s ago{reset_txt}{other_txt}{distrust_txt})"
+            )
+        budget = fills_budget(now)
+        pauses = [seconds for at, seconds in quota_pauses if now - at <= window_s]
+        lines.append(
+            f"Fills budget: {budget:.3g} req/s"
+            + (
+                f" (the quota allows no more; configured {POLL_BUDGET_RPS:g})"
+                if budget < POLL_BUDGET_RPS
+                else ""
+            )
+            + f"; reserve {RL_MIN_REMAINING_PCT:g}% of a window"
+            + (
+                f"; sat out a window {len(pauses)}x ({sum(pauses):.0f}s)"
+                if pauses
+                else ""
+            )
+        )
+    elif st.get("limit") and st.get("remaining") is not None:
         age = int(now - float(st.get("seen_at") or 0.0))
         reset_at = st.get("reset_at")
         reset_txt = (
@@ -6344,9 +6827,11 @@ SPEEDTEST_BUDGET_SHARE = 0.5
 # typical fills round trip is recommended: below that the wait for the next
 # poll is already the smaller part, and every halving doubles the requests.
 SPEEDTEST_FLOORS: tuple[float, ...] = (0.25, 0.5, 1.0, 2.0)
-# An alert's "visible in the API" time is taken as the middle between the
-# poll that did not see the fill yet and the one that did — when those two
-# are no further apart than this.
+# A fill counts as seen late when the poll before the one that found it was
+# longer ago than this, and than two and a half turns of the poll clock (see
+# the trace in _poll_address): its wallet sat out polls then. For the others
+# the "visible in the API" time is taken as the middle between those two
+# polls.
 ALERT_TRACE_GAP_S = 5.0
 ALERT_TRACE_WINDOW_S = 24 * 3600.0
 # A fill first seen later than this after it happened is not a latency
@@ -6406,6 +6891,10 @@ def alert_trace_stats(now: float | None = None) -> dict:
         "total": [],
     }
     count = carded = no_holdings = 0
+    # Fills seen late (the wallet had not been polled for much longer than
+    # the cadence says), by reason, and how long those took in all.
+    late: dict[str, int] = {}
+    late_total: list[float] = []
     for tr in alert_traces:
         if now - tr["seen"] > ALERT_TRACE_WINDOW_S:
             continue
@@ -6414,7 +6903,12 @@ def alert_trace_stats(now: float | None = None) -> dict:
         count += 1
         stages["chain_seen"].append(max(0.0, tr["seen"] - tr["exec"]))
         prev = tr["prev"]
-        if prev is not None and tr["sent"] - prev <= ALERT_TRACE_GAP_S:
+        reason = tr.get("late")
+        if reason:
+            late[reason] = late.get(reason, 0) + 1
+        elif prev is not None:
+            # Visible in the API somewhere between the poll that did not see
+            # it yet and the one that did: taken as the middle.
             visible = min(max((prev + tr["sent"]) / 2, tr["exec"]), tr["seen"])
             stages["chain_api"].append(visible - tr["exec"])
             stages["api_seen"].append(tr["seen"] - visible)
@@ -6427,11 +6921,15 @@ def alert_trace_stats(now: float | None = None) -> dict:
         if tr["delivered"] is not None:
             stages["queued_sent"].append(max(0.0, tr["delivered"] - tr["queued"]))
             stages["total"].append(max(0.0, tr["delivered"] - tr["exec"]))
+            if reason:
+                late_total.append(stages["total"][-1])
     return {
         "count": count,
         "carded": carded,
         "no_holdings": no_holdings,
         "stages": stages,
+        "late": late,
+        "late_total": late_total,
     }
 
 
@@ -6546,6 +7044,73 @@ async def _speedtest_ramp(addresses: list[str], levels: tuple[int, ...]) -> dict
     }
 
 
+# How many of everybody's latest fills /speedtest asks for when it looks
+# whether the API serves them without a wallet filter.
+SPEEDTEST_FEED_FIRST = 100
+
+
+async def _speedtest_feed(session: aiohttp.ClientSession) -> dict:
+    """Ask once for the latest fills of all wallets — /v1/orders/matches
+    without a wallet filter — to see whether the API serves that, and how
+    busy the platform is. (Where it does, one request can tell which wallets
+    have a new fill, however many are watched.)
+
+    Returns ``{"status": the HTTP status, 0 for no answer}`` and, for an
+    answer that could be read, ``"ok"`` (the API said success), ``"count"``
+    (fills returned), ``"span_s"`` (seconds between the oldest and the newest
+    of them), ``"age_s"`` (seconds since the newest) and ``"watched"`` (how
+    many of them involve a watched wallet)."""
+    status, body = 0, None
+    # (A 400 may be about the size of the page: ask again for as many as a
+    # wallet's poll does.)
+    for first in (SPEEDTEST_FEED_FIRST, 20):
+        started = time.monotonic()
+        try:
+            async with session.get(
+                f"{PREDICT_API}/v1/orders/matches",
+                params={"first": str(first)},
+                headers=_headers(),
+                timeout=aiohttp.ClientTimeout(total=10),
+            ) as resp:
+                # (It counts against the API's quota, like any request.)
+                _note_rate_limit_headers(resp.headers, "matches", started)
+                status = resp.status
+                if status == 200:
+                    body = await resp.json()
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+            return {"status": 0}
+        if status != 400:
+            break
+    if status != 200:
+        return {"status": status}
+    data = body.get("data") if isinstance(body, dict) else None
+    if not isinstance(body, dict) or not body.get("success") or not isinstance(data, list):
+        return {"status": 200, "ok": False}
+    fills = [m for m in data if isinstance(m, dict)]
+    stamps = sorted(ts for m in fills if (ts := _executed_ts(m)) is not None)
+    ours = {addr.lower() for wallets in list(watched.values()) for addr in list(wallets)}
+    involved = 0
+    for m in fills:
+        taker = m.get("taker") if isinstance(m.get("taker"), dict) else {}
+        makers = m.get("makers") if isinstance(m.get("makers"), list) else []
+        signers = {str(taker.get("signer") or "").lower()}
+        signers.update(
+            str(maker.get("signer") or "").lower()
+            for maker in makers
+            if isinstance(maker, dict)
+        )
+        if signers & ours:
+            involved += 1
+    return {
+        "status": 200,
+        "ok": True,
+        "count": len(fills),
+        "span_s": stamps[-1] - stamps[0] if len(stamps) >= 2 else None,
+        "age_s": max(0.0, time.time() - stamps[-1]) if stamps else None,
+        "watched": involved,
+    }
+
+
 async def _speedtest_measure(bot, ramp_levels: tuple[int, ...] | None = None) -> dict:
     """Take the measurements of one /speedtest run."""
     now = time.time()
@@ -6579,6 +7144,7 @@ async def _speedtest_measure(bot, ramp_levels: tuple[int, ...] | None = None) ->
         except TelegramError:
             continue
         snap["tg_ms"].append((time.monotonic() - started) * 1000.0)
+    snap["feed"] = await _speedtest_feed(session)
     if ramp_levels:
         snap["ramp"] = await _speedtest_ramp(addresses, ramp_levels)
     return snap
@@ -6619,6 +7185,7 @@ def _speedtest_report(chat_id: int, snap: dict, notice: str = ""):
         wallets=n_addr,
         interval=f"{poll_interval_for(n_addr, now):.3g}",
         rate=f"{api_request_rate(now):.0f}",
+        fills=f"{api_request_rate(now, 'matches'):.0f}",
         floor=f"{POLL_INTERVAL_MIN:g}",
         budget=f"{POLL_BUDGET_RPS:g}",
     )
@@ -6640,12 +7207,51 @@ def _speedtest_report(chat_id: int, snap: dict, notice: str = ""):
     recent_429 = sum(api_counts(ep, 1800.0, now).get("429", 0) for ep in api_stats)
     if recent_429:
         cadence += t(chat_id, "speedtest_recent_429", count=recent_429)
-    if rate_limit_state.get("limit") and now - rate_limit_state.get("seen_at", 0.0) < 600:
+    # What the API's quota allows fill polling in the long run (None when
+    # its headers don't say), and what a budget comes to under it.
+    quota = api_quota.get("matches")
+    quota_cap = quota_sustained("matches", now)
+
+    def under_quota(budget: float) -> float:
+        if quota_cap is None:
+            return budget
+        return min(budget, max(quota_cap, QUOTA_MIN_RPS))
+
+    if quota_cap is not None:
+        cadence += t(
+            chat_id,
+            "speedtest_quota",
+            limit=quota["limit"],
+            window=f"{quota['window_s']:.0f}",
+            rps=f"{quota['limit'] / quota['window_s']:.0f}",
+            remaining=quota["remaining"],
+        )
+        if quota["other_rps"] >= 1.0:
+            cadence += t(
+                chat_id, "speedtest_quota_shared", other=f"{quota['other_rps']:.0f}"
+            )
+        if quota_cap < POLL_BUDGET_RPS:
+            cadence += t(
+                chat_id,
+                "speedtest_quota_fitted",
+                budget=f"{POLL_BUDGET_RPS:g}",
+                eff=f"{under_quota(POLL_BUDGET_RPS):.3g}",
+                pct=f"{RL_MIN_REMAINING_PCT:g}",
+            )
+    elif rate_limit_state.get("limit") and now - rate_limit_state.get("seen_at", 0.0) < 600:
         cadence += t(
             chat_id,
             "speedtest_rl_headers",
             limit=rate_limit_state["limit"],
             remaining=rate_limit_state.get("remaining"),
+        )
+    pauses = [seconds for at, seconds in quota_pauses if now - at <= 1800.0]
+    if pauses:
+        cadence += t(
+            chat_id,
+            "speedtest_quota_pauses",
+            count=len(pauses),
+            seconds=f"{sum(pauses):.0f}",
         )
     parts.append(cadence)
 
@@ -6711,6 +7317,20 @@ def _speedtest_report(chat_id: int, snap: dict, notice: str = ""):
                 total=stats["carded"],
                 wait=f"{FILL_POSITIONS_WAIT_S:g}",
             )
+        if stats["late"]:
+            reasons = [
+                t(chat_id, "speedtest_late_" + reason, n=stats["late"][reason])
+                for reason in ("quota", "backoff", "own", "test", "other")
+                if stats["late"].get(reason)
+            ]
+            block += "\n" + t(
+                chat_id,
+                "speedtest_pipe_late",
+                count=sum(stats["late"].values()),
+                reasons=", ".join(reasons),
+                p50=_fmt_dur(_percentile(stats["late_total"], 0.5)),
+                max=_fmt_dur(max(stats["late_total"], default=None)),
+            )
         parts.append(block)
     else:
         parts.append(t(chat_id, "speedtest_pipe_none"))
@@ -6764,6 +7384,8 @@ def _speedtest_report(chat_id: int, snap: dict, notice: str = ""):
             t(chat_id, "speedtest_ramp_title")
             + "\n<pre>" + "\n".join(rows) + "</pre>\n" + verdict
         )
+    elif quota_cap is not None:
+        parts.append(t(chat_id, "speedtest_ramp_known"))
     else:
         parts.append(
             t(
@@ -6774,12 +7396,44 @@ def _speedtest_report(chat_id: int, snap: dict, notice: str = ""):
             )
         )
 
+    # --- everybody's fills in one request -----------------------------------
+    feed = snap.get("feed")
+    if feed and feed.get("status"):
+        if feed.get("ok"):
+            span = feed.get("span_s")
+            if feed["count"] >= 2 and span:
+                block = t(
+                    chat_id,
+                    "speedtest_feed_ok",
+                    count=feed["count"],
+                    span=_fmt_dur(span),
+                    rate=f"{(feed['count'] - 1) / span:.2g}",
+                    age=_fmt_dur(feed.get("age_s")),
+                )
+            else:
+                block = t(chat_id, "speedtest_feed_thin", count=feed["count"])
+            if feed.get("watched"):
+                block += t(chat_id, "speedtest_feed_watched", n=feed["watched"])
+            block += t(chat_id, "speedtest_feed_unused")
+        else:
+            block = t(
+                chat_id,
+                "speedtest_feed_no",
+                status=f"HTTP {feed['status']}"
+                + (", success=false" if feed["status"] == 200 else ""),
+            )
+        parts.append(block)
+
     # --- recommendation -----------------------------------------------------
     m_p50, m_p95 = rtt.get("matches", (None, None))
     rec_floor, rec_budget = _speedtest_recommend(m_p50, clean_rps)
+    if abs(under_quota(rec_budget) - under_quota(POLL_BUDGET_RPS)) <= 1e-9:
+        # Under the API's quota both come to the same: no point in changing
+        # the setting (which also follows the quota should it be raised).
+        rec_budget = POLL_BUDGET_RPS
     # What the settings plan for, leaving a 429 hold aside.
-    plan_now = max(POLL_INTERVAL_MIN, n_addr / POLL_BUDGET_RPS)
-    rec_interval = max(rec_floor, n_addr / rec_budget)
+    plan_now = max(POLL_INTERVAL_MIN, n_addr / under_quota(POLL_BUDGET_RPS))
+    rec_interval = max(rec_floor, n_addr / under_quota(rec_budget))
     budget_changed = abs(rec_budget - POLL_BUDGET_RPS) > 1e-9
     floor_changed = abs(rec_floor - POLL_INTERVAL_MIN) > 1e-9
     changed = budget_changed or abs(rec_interval - plan_now) > 1e-9
@@ -6816,17 +7470,52 @@ def _speedtest_report(chat_id: int, snap: dict, notice: str = ""):
                 wait=f"{plan_now / 2:.2g}",
             )
         )
-    if n_addr and n_addr / rec_budget > rec_floor + 1e-9:
-        bound = t(
-            chat_id,
-            "speedtest_rec_budget_bound",
-            wallets=n_addr,
-            budget=f"{rec_budget:g}",
-        )
-        if not ramp or (ramp["hit"] is None and ramp["failed"] is None):
-            # No limit found (yet): a longer test could prove a higher rate.
-            bound += t(chat_id, "speedtest_rec_budget_more")
+    if n_addr and n_addr / under_quota(rec_budget) > rec_floor + 1e-9:
+        if quota_cap is not None and quota_cap < rec_budget:
+            bound = t(
+                chat_id,
+                "speedtest_rec_quota_bound",
+                wallets=n_addr,
+                rate=f"{under_quota(rec_budget):.3g}",
+                limit=quota["limit"],
+                window=f"{quota['window_s']:.0f}",
+                pct=f"{RL_MIN_REMAINING_PCT:g}",
+            )
+        else:
+            bound = t(
+                chat_id,
+                "speedtest_rec_budget_bound",
+                wallets=n_addr,
+                budget=f"{rec_budget:g}",
+            )
+            room = (
+                0.0
+                if quota_cap is None
+                else min(math.floor(quota_cap / 5) * 5.0, POLL_BUDGET_RPS_LIMITS[1])
+            )
+            if room > rec_budget:
+                # (No more than polling at the minimum interval can use.)
+                need = math.ceil(n_addr / rec_floor / 5) * 5.0
+                bound += t(
+                    chat_id,
+                    "speedtest_rec_budget_room",
+                    cap=f"{room:g}",
+                    budget=f"{max(rec_budget, min(room, need)):g}",
+                    floor=f"{rec_floor:g}",
+                )
+            elif quota_cap is None and not pauses and (
+                not ramp or (ramp["hit"] is None and ramp["failed"] is None)
+            ):
+                # No limit found (yet): a longer test could prove a higher
+                # rate.
+                bound += t(chat_id, "speedtest_rec_budget_more")
         rec_lines.append(bound)
+    if pauses and quota_cap is None:
+        # Sitting windows out although the cadence could not be fitted to
+        # the quota (its headers don't say when a window ends).
+        rec_lines.append(
+            t(chat_id, "speedtest_hint_quota_pauses", floor=f"{POLL_INTERVAL_MIN:g}")
+        )
     if recent_429 and not (ramp and ramp["rows"]):
         rec_lines.append(t(chat_id, "speedtest_hint_429"))
     if lag_p50 is not None and wait_p50 is not None and lag_p50 >= 2 * max(wait_p50, 0.05):
@@ -6871,7 +7560,7 @@ def _speedtest_report(chat_id: int, snap: dict, notice: str = ""):
     parts.append(t(chat_id, "speedtest_note"))
 
     buttons = []
-    if not (ramp and ramp["rows"]):
+    if not (ramp and ramp["rows"]) and quota_cap is None:
         buttons.append(
             [InlineKeyboardButton(t(chat_id, "btn_speedtest_ramp"), callback_data="st:ramp")]
         )
@@ -6894,6 +7583,24 @@ def _speedtest_report(chat_id: int, snap: dict, notice: str = ""):
             [InlineKeyboardButton(t(chat_id, "btn_speedtest_reset"), callback_data="st:reset")]
         )
     return "\n\n".join(parts), (InlineKeyboardMarkup(buttons) if buttons else None)
+
+
+def _speedtest_applied(chat_id: int) -> str:
+    """The confirmation of a cadence set from Telegram."""
+    text = t(
+        chat_id,
+        "speedtest_applied",
+        floor=f"{POLL_INTERVAL_MIN:g}",
+        budget=f"{POLL_BUDGET_RPS:g}",
+    )
+    quota_cap = quota_sustained("matches")
+    if quota_cap is not None and quota_cap < POLL_BUDGET_RPS:
+        text += t(
+            chat_id,
+            "speedtest_applied_quota",
+            eff=f"{max(quota_cap, QUOTA_MIN_RPS):.3g}",
+        )
+    return text
 
 
 def _speedtest_tuning_args(args: list[str]) -> tuple[float, float] | None:
@@ -6949,14 +7656,7 @@ async def cmd_speedtest(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text(t(chat_id, "speedtest_usage"))
             return
         save_poll_tuning(*tuning)
-        await update.message.reply_text(
-            t(
-                chat_id,
-                "speedtest_applied",
-                floor=f"{POLL_INTERVAL_MIN:g}",
-                budget=f"{POLL_BUDGET_RPS:g}",
-            )
-        )
+        await update.message.reply_text(_speedtest_applied(chat_id))
         return
     ramp_levels = None
     if mode in ("full", "ramp", "quota"):
@@ -7027,12 +7727,7 @@ async def _speedtest_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE, da
         if tuning is None:
             return
         save_poll_tuning(*tuning)
-        notice = t(
-            chat_id,
-            "speedtest_applied",
-            floor=f"{POLL_INTERVAL_MIN:g}",
-            budget=f"{POLL_BUDGET_RPS:g}",
-        )
+        notice = _speedtest_applied(chat_id)
     elif action == "reset":
         save_poll_tuning(None, None)
         notice = t(
@@ -9902,6 +10597,12 @@ async def poll_loop(app: Application):
     loops: dict[str, asyncio.Task] = {}
     clock = PollClock(poll_state["interval"])
     rl_pause_logged_until = [0.0]
+    # Addresses that sat out polls since their last one, and for what: the
+    # API's quota ("quota") or a /speedtest quota test ("test").
+    sat_out: dict[str, str] = {}
+    # Whether the API's quota holds the fills budget down, and the budget
+    # that was logged for it.
+    quota_fitted: list = [False, POLL_BUDGET_RPS]
 
     connector = aiohttp.TCPConnector(
         limit=POLL_CONNECTIONS,
@@ -10532,6 +11233,9 @@ async def poll_loop(app: Application):
                         # confirming response shouldn't sit out the cadence.
                         or (POSITION_CARDS and any(w.pending_closed for _, w in due))
                     )
+                    # Not with the last of the endpoint's quota: that is
+                    # for the refresh a new fill needs.
+                    and _rate_limit_pause_s(now, "positions") <= 0
                     # These are paced; one that gets no slot now asks again
                     # on the next poll, ahead of those that had theirs.
                     and _positions_slot(
@@ -10556,6 +11260,7 @@ async def poll_loop(app: Application):
                 _addr_match_keys[addr_key] = set(match_keys)
                 prev_sent = _addr_poll_sent.get(addr_key)
                 _addr_poll_sent[addr_key] = poll_sent
+                sat_out_for = sat_out.pop(addr_key, None)
                 if addr_new:
                     executed = [
                         ts
@@ -10563,6 +11268,22 @@ async def poll_loop(app: Application):
                         if k not in prev_keys and (ts := _executed_ts(m)) is not None
                     ]
                     if executed:
+                        # Seen late — the poll before this one was much
+                        # longer ago than the cadence says — and why.
+                        late = None
+                        if prev_sent is not None and poll_sent - prev_sent > max(
+                            ALERT_TRACE_GAP_S, 2.5 * poll_state["interval"]
+                        ):
+                            if sat_out_for:
+                                late = sat_out_for
+                            elif any(w.rate_limit_until for _c, w in due):
+                                late = "backoff"
+                            elif min(
+                                (w.poll_interval_s or 0) for _c, w in watchers
+                            ) > poll_state["interval"]:
+                                late = "own"
+                            else:
+                                late = "other"
                         trace = {
                             "exec": max(executed),
                             "prev": prev_sent,
@@ -10571,6 +11292,7 @@ async def poll_loop(app: Application):
                             "queued": None,
                             "delivered": None,
                             "holdings": False,
+                            "late": late,
                         }
                         alert_traces.append(trace)
             # Fills some due watcher has not announced yet — the ones that
@@ -10590,6 +11312,9 @@ async def poll_loop(app: Application):
                 # either: it goes out without its holdings line, and the
                 # refresh follows on the scheduled path.)
                 and positions_running[0] < POSITIONS_RUNNING_LIMIT
+                # (Nor with the endpoint's quota all but used up: a 429 from
+                # it would send the wallet into its backoff.)
+                and _rate_limit_pause_s(now, "positions", 0.25) <= 0
             ):
                 # A fill we haven't seen changes the holdings right now —
                 # refresh positions immediately (never paced) so the card's
@@ -10820,19 +11545,24 @@ async def poll_loop(app: Application):
                 # Pre-emptive throttle: if the API says the quota of its
                 # current window is nearly spent, sit the window out instead
                 # of burning the last requests and tripping the 429 backoff
-                # of every wallet at once.
-                pause_s = _rate_limit_pause_s()
+                # of every wallet at once. (The cadence is fitted to the
+                # quota — see fills_budget — so this is for the case that
+                # something else used it up.)
+                pause_s = fills_quota_pause_s()
                 if pause_s > 0:
                     mono = time.monotonic()
                     if mono >= rl_pause_logged_until[0]:
                         rl_pause_logged_until[0] = mono + pause_s
+                        quota_pauses.append((time.time(), pause_s))
+                        quota = api_quota.get("matches") or rate_limit_state
                         logger.info(
                             "Rate-limit budget low (%s/%s remaining); pausing "
                             "polling %.1fs",
-                            rate_limit_state.get("remaining"),
-                            rate_limit_state.get("limit"),
+                            quota.get("remaining"),
+                            quota.get("limit"),
                             pause_s,
                         )
+                    sat_out[addr_key] = "quota"
                     await asyncio.sleep(pause_s)
                 # The next time the clock passes this address — never the
                 # turn just used. A poll that took longer than a turn waits
@@ -10850,6 +11580,7 @@ async def poll_loop(app: Application):
                     # A /speedtest quota test is under way: sit it out and
                     # take the next turn after it. (Short naps: the test
                     # ends earlier than the hold it sets while it runs.)
+                    sat_out.setdefault(addr_key, "test")
                     while (hold_s := _probe["hold_until"] - time.monotonic()) > 0:
                         await asyncio.sleep(min(hold_s, 0.25))
                     continue
@@ -10885,13 +11616,49 @@ async def poll_loop(app: Application):
                             index.setdefault(addr.lower(), []).append((chat_id, w))
                     groups = index
 
-                    interval = poll_interval_for(len(index))
+                    # The fills budget: the configured one, or what the
+                    # API's quota leaves room for. (Left alone while it moves
+                    # by a hair, so that the clock keeps an even pace.)
+                    budget = fills_budget()
+                    if (
+                        budget < POLL_BUDGET_RPS
+                        and abs(budget - poll_budget_now[0]) <= 0.02 * poll_budget_now[0]
+                    ):
+                        budget = poll_budget_now[0]
+                    poll_budget_now[0] = budget
+                    fitted = budget < POLL_BUDGET_RPS
+                    if fitted != quota_fitted[0] or (
+                        fitted and abs(budget - quota_fitted[1]) > 0.2 * quota_fitted[1]
+                    ):
+                        # (Logged when it starts, ends, or moves a lot.)
+                        quota = api_quota.get("matches") or {}
+                        if fitted:
+                            logger.info(
+                                "API quota for fills: %s requests per %s — "
+                                "polling with %.1f req/s instead of the "
+                                "configured %g",
+                                quota.get("limit"),
+                                f"{quota['window_s']:.0f}s"
+                                if quota.get("window_s")
+                                else "window",
+                                budget,
+                                POLL_BUDGET_RPS,
+                            )
+                        elif quota_fitted[0]:
+                            logger.info(
+                                "API quota for fills no longer limits polling "
+                                "(%g req/s)",
+                                budget,
+                            )
+                        quota_fitted[:] = [fitted, budget]
+
+                    interval = poll_interval_for(len(index), budget=budget)
                     clock.set_interval(interval)
                     poll_state["interval"] = interval
                     poll_state["addresses"] = len(index)
                     hold_s = poll_fast_hold_s()
                     on_hold = hold_s > 0 and interval > poll_interval_for(
-                        len(index), now=float("inf")
+                        len(index), now=float("inf"), budget=budget
                     )
                     if on_hold != fast_on_hold:
                         fast_on_hold = on_hold
@@ -10925,6 +11692,8 @@ async def poll_loop(app: Application):
                         _addr_poll_sent.pop(stale_addr, None)
                     for stale_addr in [a for a in _positions_waiting if a not in index]:
                         _positions_leave(stale_addr)
+                    for stale_addr in [a for a in sat_out if a not in index]:
+                        sat_out.pop(stale_addr, None)
 
                     for addr_key, task in list(loops.items()):
                         if task.done():
