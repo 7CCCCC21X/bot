@@ -9,6 +9,9 @@ import re
 import time
 import json
 import csv
+import hashlib
+import hmac
+import secrets
 import sqlite3
 import statistics
 import threading
@@ -23,6 +26,7 @@ from email.utils import parsedate_to_datetime
 from urllib.parse import quote
 
 import aiohttp
+from aiohttp import web
 import httpx  # python-telegram-bot's HTTP client (installed with it)
 from telegram import (
     Update,
@@ -59,7 +63,11 @@ from telegram.request import HTTPXRequest
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 PREDICT_API_KEY = os.environ.get("PREDICT_API_KEY", "")
 PREDICT_API = "https://api.predict.fun"
-# Optional: admin chat id for /raw debug command. Leave unset to disable.
+# When this process started (the dashboard shows the uptime).
+BOT_STARTED_AT = time.time()
+# Optional: the admin chat — the one chat that may use the admin commands
+# (/raw, /apistatus, /speedtest, /dashboard, the whitelist). Leave unset to
+# disable them.
 _raw_admin = os.environ.get("ADMIN_CHAT_ID", "").strip()
 ADMIN_CHAT_ID = int(_raw_admin) if _raw_admin.lstrip("-").isdigit() else None
 # Watch quotas. Free chats get DEFAULT_WATCH_LIMIT addresses; admin can grant
@@ -615,10 +623,11 @@ paused_chats: dict[int, float] = {}
 alerts_cache: dict[int, list[dict]] = {}
 # Rolling per-endpoint API status counts, one [minute, {label: count}] entry
 # per minute with traffic, label ∈ {"ok", "429", "5xx", "timeout", "other"}.
-# Powers /apistatus and /speedtest. (This used to be a log of the last 2000
-# requests per endpoint — less than a minute of polling on a busy bot, so the
-# "last 30 min" figures and any 429 older than that were silently lost.)
-API_STATS_MINUTES = 90
+# Powers /apistatus, /speedtest and the dashboard, which looks back up to a
+# day. (This used to be a log of the last 2000 requests per endpoint — less
+# than a minute of polling on a busy bot, so the "last 30 min" figures and
+# any 429 older than that were silently lost.)
+API_STATS_MINUTES = 24 * 60 + 1
 api_stats: dict[str, deque] = {
     "positions": deque(maxlen=API_STATS_MINUTES),
     "matches": deque(maxlen=API_STATS_MINUTES),
@@ -635,6 +644,12 @@ api_latency: dict[str, deque] = {
     "markets": deque(maxlen=1500),
     "feed": deque(maxlen=1500),
 }
+# Responses per endpoint since the start, and the 429s among them (the
+# dashboard draws its request rates from their growth).
+api_totals: dict[str, int] = {"positions": 0, "matches": 0, "markets": 0, "feed": 0, "429": 0}
+# (epoch_s, milliseconds) of the keep-warm pings to Telegram (see
+# telegram_keepwarm_loop): the dashboard's Telegram round trip.
+telegram_latency: deque = deque(maxlen=500)
 NOTIFY_MODES = ("split", "merged")
 db_lock = threading.Lock()
 
@@ -757,6 +772,41 @@ I18N = {
         "btn_admin_whitelist": "👑 Whitelist management",
         "btn_whale_bot": "🐋 Predict.fun whale alerts",
         "admin_only": "⛔ Admin only.",
+        "dash_link": (
+            "🖥 <b>Dashboard</b>\n"
+            "Tap the button to sign in. The link works once, within {minutes} "
+            "minutes; that browser then stays signed in for {days} days.\n"
+            "<i>Keep this message to yourself. /dashboard logout signs out every "
+            "browser.</i>"
+        ),
+        "dash_open": "🖥 Open dashboard",
+        "dash_revoked": (
+            "✅ Every browser is signed out of the dashboard. /dashboard sends a "
+            "new sign-in link."
+        ),
+        "dash_off": (
+            "🖥 The web dashboard is off: the bot is not listening on a port.\n\n"
+            "<b>Railway</b>: in the service's Settings → Networking, tap "
+            "<b>Generate Domain</b>, then redeploy. Railway sets PORT and the "
+            "domain, and the bot picks both up.\n"
+            "<b>Elsewhere</b>: set <code>DASHBOARD_URL</code> to the address "
+            "browsers will use (such as https://bot.example.com), make port "
+            "<code>DASHBOARD_PORT</code> (8080 by default) reachable there, and "
+            "restart."
+        ),
+        "dash_failed": (
+            "⚠️ The dashboard could not start on port {port}: <code>{error}</code>\n"
+            "Set <code>DASHBOARD_PORT</code> to a free port (0 turns the dashboard "
+            "off) and restart."
+        ),
+        "dash_no_url": (
+            "🖥 The dashboard is running on port {port}, but the bot does not know "
+            "the address browsers reach it at.\n\n"
+            "<b>Railway</b>: Settings → Networking → <b>Generate Domain</b> (port "
+            "{port}), then redeploy.\n"
+            "<b>Elsewhere</b>: set <code>DASHBOARD_URL</code> (such as "
+            "https://bot.example.com) and restart."
+        ),
         "admin_wl_header": (
             "<b>👑 Whitelist ({count})</b>\n"
             "Free cap: {free} · Whitelisted cap: {wl}\n\n"
@@ -1580,6 +1630,34 @@ I18N = {
         "btn_admin_whitelist": "👑 白名单管理",
         "btn_whale_bot": "🐋 Predict.fun 大额交易监控",
         "admin_only": "⛔ 仅管理员可用。",
+        "dash_link": (
+            "🖥 <b>管理看板</b>\n"
+            "点下方按钮登录。链接只能用一次，{minutes} 分钟内有效；登录后这个浏览器 "
+            "{days} 天内不用再登录。\n"
+            "<i>请勿转发这条消息。发 /dashboard logout 可以让所有浏览器退出登录。</i>"
+        ),
+        "dash_open": "🖥 打开看板",
+        "dash_revoked": "✅ 所有浏览器都已退出看板。发 /dashboard 获取新的登录链接。",
+        "dash_off": (
+            "🖥 网页看板没有开启：机器人没有监听端口。\n\n"
+            "<b>Railway</b>：在服务的 Settings → Networking 里点 <b>Generate "
+            "Domain</b>，然后重新部署。Railway 会提供 PORT 和域名，机器人会自动用上。\n"
+            "<b>其他平台</b>：把 <code>DASHBOARD_URL</code> 设为浏览器访问的地址"
+            "（例如 https://bot.example.com），让端口 <code>DASHBOARD_PORT</code>"
+            "（默认 8080）能从外面访问，然后重启。"
+        ),
+        "dash_failed": (
+            "⚠️ 看板无法在端口 {port} 上启动：<code>{error}</code>\n"
+            "把 <code>DASHBOARD_PORT</code> 设为一个空闲端口（设为 0 可关闭看板），"
+            "然后重启。"
+        ),
+        "dash_no_url": (
+            "🖥 看板已在端口 {port} 上运行，但机器人不知道浏览器该用哪个地址访问。\n\n"
+            "<b>Railway</b>：Settings → Networking → <b>Generate Domain</b>"
+            "（端口填 {port}），然后重新部署。\n"
+            "<b>其他平台</b>：设置 <code>DASHBOARD_URL</code>（例如 "
+            "https://bot.example.com），然后重启。"
+        ),
         "admin_wl_header": (
             "<b>👑 白名单（{count}）</b>\n"
             "免费上限：{free} · 白名单上限：{wl}\n\n"
@@ -3043,6 +3121,9 @@ def _record_api(endpoint: str, label: str, started: float | None = None) -> None
     now = time.time()
     if label == "429":
         _note_429(now)
+        api_totals["429"] += 1
+    if endpoint in api_totals:
+        api_totals[endpoint] += 1
     bucket = api_stats.get(endpoint)
     if bucket is not None:
         minute = int(now // 60)
@@ -3062,10 +3143,11 @@ def api_counts(endpoint: str, window_s: float, now: float | None = None) -> dict
     now = time.time() if now is None else now
     first_minute = int((now - window_s) // 60)
     out: dict[str, int] = {}
-    for minute, counts in api_stats.get(endpoint) or ():
-        if minute >= first_minute:
-            for label, n in counts.items():
-                out[label] = out.get(label, 0) + n
+    for minute, counts in reversed(api_stats.get(endpoint) or ()):
+        if minute < first_minute:
+            break
+        for label, n in counts.items():
+            out[label] = out.get(label, 0) + n
     return out
 
 
@@ -3079,14 +3161,19 @@ def api_request_rate(now: float | None = None, endpoint: str | None = None) -> f
     for name, bucket in api_stats.items():
         if endpoint is not None and name != endpoint:
             continue
-        for m, counts in bucket:
+        for m, counts in reversed(bucket):
+            if m < minute - 1:
+                break
             if m == minute - 1:
                 last_full += sum(counts.values())
             elif m == minute:
                 current += sum(counts.values())
+    # (Only the part of a minute the bot was running counts; min(): a clock
+    # set back after the start.)
+    started = min(BOT_STARTED_AT, now)
     if last_full:
-        return last_full / 60.0
-    return current / max(1.0, now - minute * 60)
+        return last_full / (60.0 - min(59.0, max(0.0, started - (minute - 1) * 60)))
+    return current / max(1.0, now - max(minute * 60, started))
 
 
 def poll_fast_hold_s(now: float | None = None) -> float:
@@ -3449,8 +3536,8 @@ QUOTA_DISTRUST_S = 600.0
 quota_pauses: deque = deque(maxlen=400)
 # The fills quota's past windows, as far as they were seen: (epoch seconds of
 # the first reading, seconds to the last, our requests, other requests, the
-# least that was left).
-quota_history: deque = deque(maxlen=200)
+# least that was left). A day of one-minute windows (the dashboard's charts).
+quota_history: deque = deque(maxlen=2000)
 
 
 def quota_others_now(endpoint: str = "matches") -> float | None:
@@ -7297,6 +7384,25 @@ def _latency_window(endpoint: str, window_s: float, now: float) -> list[float]:
     return [ms for ts, ms in api_latency.get(endpoint) or () if now - ts <= window_s]
 
 
+def _trace_stages(tr: dict) -> dict:
+    """The stages of one traced alert, in seconds (see alert_trace_stats)."""
+    out = {"chain_seen": max(0.0, tr["seen"] - tr["exec"])}
+    prev = tr["prev"]
+    if not tr.get("late") and prev is not None:
+        # Visible in the API somewhere between the poll that did not see it
+        # yet and the one that did: taken as the middle.
+        visible = min(max((prev + tr["sent"]) / 2, tr["exec"]), tr["seen"])
+        out["chain_api"] = visible - tr["exec"]
+        out["api_seen"] = tr["seen"] - visible
+    if tr["queued"] is not None:
+        out["seen_queued"] = max(0.0, tr["queued"] - tr["seen"])
+        if tr["delivered"] is not None:
+            out["queued_sent"] = max(0.0, tr["delivered"] - tr["queued"])
+            out["total"] = max(0.0, tr["delivered"] - tr["exec"])
+    return out
+
+
+
 def alert_trace_stats(now: float | None = None) -> dict:
     """Split the delay of the recent fill alerts into its stages (seconds)."""
     now = time.time() if now is None else now
@@ -7323,28 +7429,19 @@ def alert_trace_stats(now: float | None = None) -> dict:
         count += 1
         source = tr.get("via") or "sweep"
         via[source] = via.get(source, 0) + 1
-        stages["chain_seen"].append(max(0.0, tr["seen"] - tr["exec"]))
-        prev = tr["prev"]
+        traced = _trace_stages(tr)
+        for stage, seconds in traced.items():
+            stages[stage].append(seconds)
         reason = tr.get("late")
         if reason:
             late[reason] = late.get(reason, 0) + 1
-        elif prev is not None:
-            # Visible in the API somewhere between the poll that did not see
-            # it yet and the one that did: taken as the middle.
-            visible = min(max((prev + tr["sent"]) / 2, tr["exec"]), tr["seen"])
-            stages["chain_api"].append(visible - tr["exec"])
-            stages["api_seen"].append(tr["seen"] - visible)
         if tr["queued"] is None:
             continue
         carded += 1
         if not tr["holdings"]:
             no_holdings += 1
-        stages["seen_queued"].append(max(0.0, tr["queued"] - tr["seen"]))
-        if tr["delivered"] is not None:
-            stages["queued_sent"].append(max(0.0, tr["delivered"] - tr["queued"]))
-            stages["total"].append(max(0.0, tr["delivered"] - tr["exec"]))
-            if reason:
-                late_total.append(stages["total"][-1])
+        if reason and "total" in traced:
+            late_total.append(traced["total"])
     return {
         "count": count,
         "carded": carded,
@@ -11062,6 +11159,8 @@ _addr_txs: dict[str, set[str]] = {}
 #   holdings   whether the card could quote the post-fill holdings
 #   late       why the wallet had not been polled for longer than the
 #              cadence says, if so (see _poll_address)
+#   addr       the wallet (lowercased)
+#   fills      how many new fills that poll found
 ALERT_TRACE_MAX = 400
 alert_traces: deque = deque(maxlen=ALERT_TRACE_MAX)
 
@@ -12075,6 +12174,8 @@ async def poll_loop(app: Application):
                             "delivered": None,
                             "holdings": False,
                             "late": late,
+                            "addr": addr_key,
+                            "fills": len(new_fills),
                         }
                         alert_traces.append(trace)
             # Fills some due watcher has not announced yet — the ones that
@@ -12601,6 +12702,900 @@ async def poll_loop(app: Application):
             feed_state["status"] = "off"
 
 
+# ==================== Web dashboard ====================
+#
+# A status page for the admin, served by the bot itself: what /apistatus and
+# /speedtest report, live, and the last 24 hours as charts. Only the admin
+# gets in. The page and its data need a session cookie, and the one way to
+# get one is a sign-in link the bot sends to the admin chat (/dashboard). A
+# link works once, within DASHBOARD_LINK_TTL_S; the cookie it sets lasts
+# DASHBOARD_SESSION_DAYS and is signed with a secret kept in SQLite, so a
+# restart keeps the admin signed in. "/dashboard logout" signs every browser
+# out. The dashboard only reads the bot's state: it sends nothing to the
+# Predict API.
+#
+#   DASHBOARD_PORT   port to listen on; 0 turns the dashboard off. Default:
+#                    PORT (Railway sets it), else 8080 when the public
+#                    address is known, else off.
+#   DASHBOARD_URL    the address browsers open it at, such as
+#                    https://bot.example.com. Default: the service's
+#                    Railway domain (RAILWAY_PUBLIC_DOMAIN, set once a domain
+#                    is generated under Settings → Networking).
+#   DASHBOARD_HOST   interface to listen on (default 0.0.0.0).
+
+
+def _dashboard_url_env() -> str | None:
+    url = os.environ.get("DASHBOARD_URL", "").strip()
+    if not url:
+        url = os.environ.get("RAILWAY_PUBLIC_DOMAIN", "").strip()
+    if not url:
+        return None
+    if "://" not in url:
+        url = "https://" + url
+    return url.rstrip("/")
+
+
+def _dashboard_port_env() -> int | None:
+    for name in ("DASHBOARD_PORT", "PORT"):
+        raw = os.environ.get(name, "").strip()
+        if not raw:
+            continue
+        port = int(raw) if raw.isascii() and raw.isdigit() else -1
+        if 0 < port < 65536:
+            return port
+        if name == "DASHBOARD_PORT":
+            return None     # 0 (or no port at all): off
+    return 8080 if _dashboard_url_env() else None
+
+
+DASHBOARD_URL = _dashboard_url_env()
+DASHBOARD_PORT = _dashboard_port_env()
+DASHBOARD_HOST = os.environ.get("DASHBOARD_HOST", "").strip() or "0.0.0.0"
+# How long a sign-in link from /dashboard works (it works once).
+DASHBOARD_LINK_TTL_S = 600.0
+# How long a browser stays signed in.
+DASHBOARD_SESSION_S = max(1.0 / 24, _env_float("DASHBOARD_SESSION_DAYS", 30.0)) * 86400.0
+DASHBOARD_COOKIE = "pmb_dash"
+# The page: one self-contained file (nothing is loaded from anywhere else).
+DASHBOARD_PAGE_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "web", "dashboard.html"
+)
+# The history behind the charts: one sample every DASH_SAMPLE_S, for the
+# last DASH_HISTORY_S. In memory only — a restart starts it afresh.
+DASH_SAMPLE_S = 10.0
+DASH_HISTORY_S = 24 * 3600.0
+# At most this many points per chart line, however long the range.
+DASH_POINTS = 360
+# Alerts and log lines the page gets at most.
+DASH_ALERTS_MAX = 400
+DASH_EVENTS_MAX = 200
+# (epoch seconds, requests to matches / feed / positions / markets so far,
+# 429s so far, the fills quota's remaining / limit / sustained req/s, the
+# fill poll interval, wallets).
+dash_history: deque = deque(maxlen=int(DASH_HISTORY_S / DASH_SAMPLE_S) + 2)
+# The bot's own log lines, INFO and up: (epoch seconds, level, text).
+dash_events: deque = deque(maxlen=500)
+_dash: dict = {
+    "runner": None,     # the aiohttp AppRunner while the server runs
+    "error": None,      # why it could not start, if so
+    "secret": b"",      # key of the session cookies (bot_settings)
+    "gen": 1,           # sessions of an earlier generation are void
+    "page": None,       # the page template, once read
+}
+# Sign-in links not used yet: sha256 of the token -> when it expires.
+_dash_links: dict[str, float] = {}
+# Where the database lives (on_startup fills it in; the page warns when it
+# is not on a persistent volume).
+_dash_db: dict = {"on_volume": None, "volume": False}
+
+
+class _DashboardLog(logging.Handler):
+    """Keeps the bot's recent log lines for the dashboard, with the bot token
+    and the API key blanked out."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            text = record.getMessage()
+            exc = record.exc_info[1] if record.exc_info else None
+            if exc is not None:
+                text += f" — {type(exc).__name__}: {exc}"
+            for secret in (TELEGRAM_BOT_TOKEN, PREDICT_API_KEY):
+                if secret and len(secret) >= 6:
+                    text = text.replace(secret, "•••")
+            dash_events.append((time.time(), record.levelname, text[:1000]))
+        except Exception:
+            self.handleError(record)
+
+
+logger.addHandler(_DashboardLog(logging.INFO))
+
+
+def _dashboard_load_secret() -> None:
+    stored = db_load_settings()
+    try:
+        key = bytes.fromhex(stored.get("dashboard_secret", ""))
+    except ValueError:
+        key = b""
+    if len(key) < 32:
+        key = secrets.token_bytes(32)
+        db_save_settings({"dashboard_secret": key.hex()})
+    gen = stored.get("dashboard_gen", "")
+    _dash["secret"] = key
+    _dash["gen"] = int(gen) if gen.isascii() and gen.isdigit() else 1
+
+
+def dashboard_revoke() -> None:
+    """Sign every browser out, and void the links not used yet."""
+    _dash["gen"] += 1
+    _dash_links.clear()
+    db_save_settings({"dashboard_gen": str(_dash["gen"])})
+
+
+def _dash_hash(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def dashboard_new_link(now: float | None = None) -> str:
+    """A new one-time sign-in token (see DASHBOARD_LINK_TTL_S)."""
+    now = time.time() if now is None else now
+    for key, until in list(_dash_links.items()):
+        if until <= now:
+            del _dash_links[key]
+    while len(_dash_links) >= 20:
+        del _dash_links[next(iter(_dash_links))]
+    token = secrets.token_urlsafe(32)
+    _dash_links[_dash_hash(token)] = now + DASHBOARD_LINK_TTL_S
+    return token
+
+
+def _dash_take_link(token: str, now: float) -> bool:
+    """Use up a sign-in token: True if it was valid."""
+    if not token or len(token) > 128:
+        return False
+    until = _dash_links.pop(_dash_hash(token), None)
+    return until is not None and until > now
+
+
+def _dash_sign(payload: str) -> str:
+    return hmac.new(_dash["secret"], payload.encode(), hashlib.sha256).hexdigest()
+
+
+def _dash_new_session(now: float) -> str:
+    payload = f"{_dash['gen']}.{int(now + DASHBOARD_SESSION_S)}.{secrets.token_hex(8)}"
+    return f"{payload}.{_dash_sign(payload)}"
+
+
+def _dash_session_ok(value: str | None, now: float) -> bool:
+    """Whether a session cookie is ours, current and not signed out."""
+    if not value or not _dash["secret"] or len(value) > 256:
+        return False
+    payload, _, sig = value.rpartition(".")
+    if not hmac.compare_digest(sig.encode(), _dash_sign(payload).encode()):
+        return False
+    gen, expires, _sid = payload.split(".")
+    return int(gen) == _dash["gen"] and int(expires) > now
+
+
+# --- the state the page shows ---------------------------------------------
+
+
+def _n(value, digits: int = 3):
+    """A number for the page: rounded; None when missing or not finite."""
+    if value is None:
+        return None
+    value = float(value)
+    return round(value, digits) if math.isfinite(value) else None
+
+
+def _short_addr(addr: str) -> str:
+    return f"{addr[:6]}…{addr[-4:]}" if len(addr) > 12 else addr
+
+
+def dashboard_sample(now: float | None = None) -> None:
+    """Add one point to the charts' history."""
+    now = time.time() if now is None else now
+    q = api_quota.get("matches")
+    fresh = q is not None and now - q["seen_at"] <= QUOTA_STALE_S
+    dash_history.append(
+        (
+            now,
+            api_totals["matches"],
+            api_totals["feed"],
+            api_totals["positions"],
+            api_totals["markets"],
+            api_totals["429"],
+            q["remaining"] if fresh else None,
+            q["limit"] if fresh else None,
+            quota_sustained("matches", now),
+            poll_state["interval"] if poll_state["addresses"] else None,
+            poll_state["addresses"],
+        )
+    )
+
+
+async def dashboard_sample_loop() -> None:
+    while True:
+        await asyncio.sleep(DASH_SAMPLE_S)
+        try:
+            dashboard_sample()
+        except Exception as e:
+            logger.warning("Dashboard: sampling failed: %r", e)
+
+
+def dashboard_history(range_s: float, now: float) -> dict:
+    """The history over the last ``range_s`` seconds, in at most DASH_POINTS
+    buckets: requests per second by kind and the number of 429s (from the
+    counters' growth over the bucket); from the fills quota's windows that
+    overlap the bucket, the requests per second somebody else took from it
+    and the least it had left (from the samples when no window is known);
+    its limit and what it allows in the long run, the longest poll interval
+    and the wallets."""
+    start = now - range_s
+    q = api_quota.get("matches")
+    # (A point spans a quota window at least: what somebody else took is
+    # known per window, and the quota is a limit per window.)
+    window = float(q["window_s"]) if q is not None and q.get("window_s") else 0.0
+    step = max(DASH_SAMPLE_S, range_s / DASH_POINTS, window)
+    # The fills quota's windows, the current one so far included; each one
+    # counts until the next one opens.
+    wins = list(quota_history)
+    if q is not None:
+        since, left_then, count_then = q["mark"]
+        seen = q["seen_at"] - since
+        if seen >= 5.0 and (not wins or since > wins[-1][0]):
+            ours = q["count"] - count_then
+            others = max(0.0, left_then - q["remaining"] - ours)
+            span = max(seen, 0.9 * q["window_s"]) if q["window_s"] else seen
+            wins.append((since, span, ours, others, q["remaining"]))
+    ends = [w[0] for w in wins[1:]] + ([wins[-1][0] + wins[-1][1]] if wins else [])
+    wi = 0
+    keys = ("matches", "feed", "positions", "markets", "n429")
+    out: dict = {
+        "step": step,
+        "t": [],
+        **{k: [] for k in keys},
+        "others": [],
+        "remaining": [],
+        "limit": [],
+        "sustained": [],
+        "interval": [],
+        "wallets": [],
+    }
+    base = None          # the last sample before the current bucket
+    bucket: list = []
+
+    def flush(index: int) -> None:
+        nonlocal wi
+        last = bucket[-1]
+        first = base if base is not None else (bucket[0] if len(bucket) > 1 else None)
+        out["t"].append(_n(last[0], 1))
+        span = last[0] - first[0] if first is not None else 0.0
+        for i, key in enumerate(keys, start=1):
+            if span <= 0:
+                out[key].append(None)
+            elif key == "n429":
+                out[key].append(last[i] - first[i])
+            else:
+                out[key].append(_n((last[i] - first[i]) / span, 2))
+        lo, hi = start + index * step, start + (index + 1) * step
+        while wi < len(wins) and ends[wi] <= lo:
+            wi += 1
+        # Somebody else's requests per second: the windows' rates, weighted
+        # by how much of the point each one covers.
+        weighted = covered = 0.0
+        left = []
+        j = wi
+        while j < len(wins) and wins[j][0] < hi:
+            since, span, _ours, others, low = wins[j]
+            overlap = min(hi, ends[j]) - max(lo, since)
+            if overlap > 0:
+                weighted += others / span * overlap
+                covered += overlap
+                left.append(low)
+            j += 1
+        out["others"].append(_n(weighted / covered, 2) if covered > 0 else None)
+        if not left:
+            left = [row[6] for row in bucket if row[6] is not None]
+        out["remaining"].append(min(left) if left else None)
+        out["limit"].append(last[7])
+        out["sustained"].append(_n(last[8], 2))
+        waits = [row[9] for row in bucket if row[9] is not None]
+        out["interval"].append(_n(max(waits), 2) if waits else None)
+        out["wallets"].append(last[10])
+
+    index = None
+    for row in dash_history:
+        if row[0] < start:
+            base = row
+            continue
+        i = int((row[0] - start) // step)
+        if index is not None and i != index:
+            flush(index)
+            base = bucket[-1]
+            bucket = []
+        index = i
+        bucket.append(row)
+    if bucket:
+        flush(index)
+    return out
+
+
+def _dash_pcts(values: list[float]) -> dict | None:
+    if not values:
+        return None
+    return {
+        "p50": _n(_percentile(values, 0.5)),
+        "p90": _n(_percentile(values, 0.9)),
+        "n": len(values),
+    }
+
+
+def dashboard_state(range_s: float, now: float | None = None) -> dict:
+    """Everything the page shows, as JSON-ready data. ``range_s``: how far
+    back the charts, the alerts and the log go."""
+    now = time.time() if now is None else now
+    since = now - range_s
+    n_addr = poll_state["addresses"]
+
+    # --- the fill poll cadence, worked out as /speedtest does --------------
+    share = feed_share_rps(now)
+    cap = quota_sustained("matches", now)
+    usual = POLL_BUDGET_RPS if cap is None else min(POLL_BUDGET_RPS, max(cap, QUOTA_MIN_RPS))
+    sweep_usual = max(QUOTA_MIN_RPS, usual - share)
+    plan = poll_interval_for(n_addr, now, budget=sweep_usual) if n_addr else None
+    current = poll_interval_for(n_addr, now) if n_addr else None
+    hold_s = poll_fast_hold_s(now)
+    if hold_s > 0:
+        limited_by = "hold"
+    elif n_addr and n_addr / sweep_usual > POLL_INTERVAL_MIN:
+        limited_by = "quota" if cap is not None and cap < POLL_BUDGET_RPS else "budget"
+    else:
+        limited_by = "floor"
+    stalled = bool(
+        n_addr
+        and current > 1.5 * plan + 0.5
+        and not quota_window_ending("matches", now)
+    )
+    pauses = [seconds for at, seconds in quota_pauses if now - at <= 1800.0]
+    stalled_s = sum(seconds for at, seconds in poll_stalls if now - at <= 1800.0)
+
+    # --- the fill feed -------------------------------------------------------
+    kinds: dict[str, int] = {}
+    for at, kind in reversed(feed_log):
+        if now - at > 1800.0:
+            break
+        kinds[kind] = kinds.get(kind, 0) + 1
+    fs = feed_state
+
+    # --- quotas ------------------------------------------------------------
+    quotas: dict = {}
+    for endpoint in ("matches", "positions", "markets"):
+        q = api_quota.get(endpoint)
+        if q is None:
+            continue
+        reset_at = q["reset_at"]
+        quotas[endpoint] = {
+            "limit": q["limit"],
+            "remaining": q["remaining"],
+            "window_s": _n(q["window_s"], 1),
+            "reset_in": (
+                _n(reset_at - now, 1)
+                if reset_at and q["confirmed"] and reset_at > now
+                else None
+            ),
+            "age_s": _n(now - q["seen_at"], 1),
+            "other_rps": _n(q["other_rps"], 2),
+            "others_now": _n(quota_others_now(endpoint), 2),
+            "sustained": _n(quota_sustained(endpoint, now), 2),
+            "allows": _n(quota_allows(endpoint, now), 2),
+            "reserve": _n(q["limit"] * RL_MIN_REMAINING_PCT / 100.0, 1),
+            "distrust": q["distrust_until"] > now,
+        }
+    headers = None
+    st = rate_limit_state
+    if not quotas and st.get("limit") and st.get("remaining") is not None:
+        headers = {
+            "limit": st["limit"],
+            "remaining": st["remaining"],
+            "age_s": _n(now - float(st.get("seen_at") or 0.0), 1),
+        }
+
+    # --- round trips ---------------------------------------------------------
+    rtt: dict = {}
+    for endpoint in ("matches", "feed", "positions", "markets"):
+        samples = _latency_window(endpoint, SPEEDTEST_RTT_WINDOW_S, now)
+        if samples:
+            rtt[endpoint] = {
+                "p50": _n(_percentile(samples, 0.5), 1),
+                "p95": _n(_percentile(samples, 0.95), 1),
+                "n": len(samples),
+            }
+    tg = [ms for at, ms in telegram_latency if now - at <= 3600.0]
+    if tg:
+        rtt["telegram"] = {
+            "p50": _n(_percentile(tg, 0.5), 1),
+            "p95": _n(_percentile(tg, 0.95), 1),
+            "n": len(tg),
+        }
+
+    # --- alerts --------------------------------------------------------------
+    notes = {
+        a: w.note for a, w in (watched.get(ADMIN_CHAT_ID) or {}).items() if w.note
+    }
+    stats24 = alert_trace_stats(now)
+    items: list[dict] = []
+    for tr in reversed(alert_traces):
+        if tr["seen"] < since or tr["seen"] > now:
+            continue
+        if tr["seen"] - tr["exec"] > ALERT_TRACE_STALE_S:
+            continue
+        addr_key = tr.get("addr") or ""
+        item = {
+            "exec": _n(tr["exec"]),
+            "seen": _n(tr["seen"]),
+            "queued": _n(tr["queued"]),
+            "delivered": _n(tr["delivered"]),
+            "via": tr.get("via") or "sweep",
+            "late": tr.get("late"),
+            "holdings": bool(tr["holdings"]),
+            "fills": tr.get("fills"),
+            "wallet": _short_addr(addr_key) if addr_key else None,
+            "note": notes.get(addr_key),
+            "chats": sum(1 for wallets in watched.values() if addr_key in wallets),
+        }
+        item.update({k: _n(v) for k, v in _trace_stages(tr).items()})
+        items.append(item)
+        if len(items) >= DASH_ALERTS_MAX:
+            break
+    stage_keys = ("chain_api", "api_seen", "chain_seen", "seen_queued", "queued_sent", "total")
+    via: dict[str, int] = {}
+    late: dict[str, int] = {}
+    for item in items:
+        via[item["via"]] = via.get(item["via"], 0) + 1
+        if item["late"]:
+            late[item["late"]] = late.get(item["late"], 0) + 1
+
+    # --- wallets held back after a 429 ---------------------------------------
+    throttled: dict[str, dict] = {}
+    for wallets in watched.values():
+        for addr_key, w in wallets.items():
+            if w.rate_limit_until and w.rate_limit_until > now:
+                row = throttled.setdefault(
+                    addr_key,
+                    {"wallet": _short_addr(addr_key), "retry_in": 0.0, "level": 0, "chats": 0},
+                )
+                row["retry_in"] = max(row["retry_in"], _n(w.rate_limit_until - now, 1))
+                row["level"] = max(row["level"], w.rate_limit_level)
+                row["chats"] += 1
+    throttled_rows = sorted(throttled.values(), key=lambda r: -r["retry_in"])
+
+    return {
+        "v": 1,
+        "now": _n(now),
+        "range": range_s,
+        "started": _n(BOT_STARTED_AT),
+        "lang": get_lang(ADMIN_CHAT_ID) if ADMIN_CHAT_ID is not None else "en",
+        "version": (os.environ.get("RAILWAY_GIT_COMMIT_SHA", "").strip()[:7] or None),
+        "history_from": _n(dash_history[0][0]) if dash_history else None,
+        "sample_s": DASH_SAMPLE_S,
+        "db": dict(_dash_db),
+        "wallets": {
+            "addresses": n_addr,
+            "chats": sum(1 for wallets in watched.values() if wallets),
+            "paused_chats": len(paused_chats),
+            "paused_wallets": sum(len(watched.get(cid) or ()) for cid in paused_chats),
+        },
+        "settings": {
+            "floor": POLL_INTERVAL_MIN,
+            "budget": POLL_BUDGET_RPS,
+            "cautious": POLL_INTERVAL,
+            "tuned": not poll_tuning_is_default(),
+            "env_floor": _POLL_TUNING_ENV[0],
+            "env_budget": _POLL_TUNING_ENV[1],
+            "feed": FEED_INTERVAL_S,
+            "reserve_pct": RL_MIN_REMAINING_PCT,
+            "positions_every": POSITIONS_POLL_INTERVAL_S,
+            "positions_budget": POSITIONS_BUDGET_RPS,
+        },
+        "cadence": {
+            "interval": _n(current, 2),
+            "plan": _n(plan, 2),
+            "limited_by": limited_by,
+            "stalled": stalled,
+            "hold_s": _n(hold_s, 1),
+            "budget": _n(usual, 2),
+            "budget_now": _n(fills_budget(now), 2),
+            "sweep": _n(sweep_usual, 2),
+            "stalled_s": _n(stalled_s, 1),
+            "pauses": len(pauses),
+            "paused_s": _n(sum(pauses), 1),
+            "window_ending": quota_window_ending("matches", now),
+        },
+        "rates": {endpoint: _n(api_request_rate(now, endpoint), 2) for endpoint in api_stats},
+        "n429": sum(api_counts(endpoint, 1800.0, now).get("429", 0) for endpoint in api_stats),
+        "feed": {
+            "enabled": FEED_INTERVAL_S > 0,
+            "status": fs["status"],
+            "interval": _n(feed_interval_s(now), 2),
+            "count": fs["count"],
+            "span_s": _n(fs["span_s"], 1),
+            "last_ok_ago": _n(now - fs["last_ok"], 1) if fs["last_ok"] else None,
+            "http": fs["http"],
+            "retry_in": (
+                _n(max(0.0, fs["retry_at"] - now), 1) if fs["status"] == "refused" else None
+            ),
+            "share": _n(share, 2),
+            "triggers": kinds.get("trigger", 0),
+            "rechecks": kinds.get("recheck", 0),
+        },
+        "quota": quotas,
+        "headers": headers,
+        "rtt": rtt,
+        "outbox": {
+            "queued": sum(len(q) for q in _outbox.values()),
+            **outbox_stats,
+        },
+        "positions": {
+            "cached": len(_addr_positions),
+            "refreshing": len(_positions_inflight),
+            "in_line": positions_in_line(),
+        },
+        "markets": {
+            "cached": len(market_cache),
+            "refreshing": len(_market_inflight),
+            "held": sum(1 for until, _fails in _market_retry.values() if until > now),
+        },
+        "throttled": {"count": len(throttled_rows), "top": throttled_rows[:10]},
+        "history": dashboard_history(range_s, now),
+        "api": {endpoint: api_counts(endpoint, range_s, now) for endpoint in api_stats},
+        "alerts": {
+            "items": items,
+            "stages": {k: _dash_pcts([i[k] for i in items if i.get(k) is not None]) for k in stage_keys},
+            "count": len(items),
+            "carded": sum(1 for i in items if i["queued"] is not None),
+            "no_holdings": sum(1 for i in items if i["queued"] is not None and not i["holdings"]),
+            "via": via,
+            "late": late,
+        },
+        "alerts24": {
+            "count": stats24["count"],
+            "total": _dash_pcts(stats24["stages"]["total"]),
+            "via": stats24["via"],
+        },
+        "events": [
+            {"t": _n(at), "level": level, "text": text}
+            for at, level, text in reversed(dash_events)
+            if since <= at
+        ][:DASH_EVENTS_MAX],
+    }
+
+
+def _dash_dumps(data) -> str:
+    try:
+        return json.dumps(data, separators=(",", ":"), allow_nan=False)
+    except ValueError:
+        # (A number that is not finite slipped through: send it as null
+        # rather than fail the whole page.)
+        def clean(value):
+            if isinstance(value, float) and not math.isfinite(value):
+                return None
+            if isinstance(value, dict):
+                return {k: clean(v) for k, v in value.items()}
+            if isinstance(value, (list, tuple)):
+                return [clean(v) for v in value]
+            return value
+
+        return json.dumps(clean(data), separators=(",", ":"), allow_nan=False)
+
+
+# --- the web server ----------------------------------------------------------
+
+# The small pages around the dashboard (signed out, signing in, link used up)
+# are in both languages: they are shown before the bot knows who is asking.
+_DASH_PAGE = """<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>{title}</title>
+<style nonce="{nonce}">
+:root{{color-scheme:light;--page:#f9f9f9;--surface:#fff;--ink:#191919;--ink2:#666;--line:rgba(11,11,11,.1);--accent:#257de0}}
+@media (prefers-color-scheme:dark){{:root{{color-scheme:dark;--page:#0b0b0b;--surface:#191919;--ink:#efefef;--ink2:#9c9c9c;--line:rgba(255,255,255,.1);--accent:#338ced}}}}
+body{{margin:0;min-height:100vh;display:grid;place-items:center;background:var(--page);color:var(--ink);font:16px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif}}
+main{{max-width:440px;margin:24px;padding:28px;background:var(--surface);border:1px solid var(--line);border-radius:12px}}
+h1{{font-size:20px;margin:0 0 14px;font-weight:600}}
+p{{margin:0 0 10px}}
+p.en{{color:var(--ink2);font-size:14px}}
+button{{font:inherit;margin-top:8px;padding:10px 20px;border:0;border-radius:8px;background:var(--accent);color:#fff;cursor:pointer}}
+</style></head><body><main>{body}</main>{script}</body></html>"""
+
+_DASH_TEXT = {
+    "locked": (
+        "看板 · Dashboard",
+        (
+            "<h1>🔒 仅管理员可用 · Admin only</h1>"
+            "<p>在 Telegram 的管理员聊天里给机器人发送 /dashboard，点它回复里的按钮登录。</p>"
+            '<p class="en">Send /dashboard to the bot from the admin chat in Telegram, '
+            "then tap the button in its reply.</p>"
+        ),
+    ),
+    "login": (
+        "登录 · Sign in",
+        (
+            "<h1>正在登录… · Signing in…</h1>"
+            '<form method="post" action="/login">'
+            '<input type="hidden" name="t" value="{token}">'
+            "<p>如果没有自动跳转，请点下面的按钮。</p>"
+            '<p class="en">If nothing happens, tap the button.</p>'
+            '<button type="submit">继续 · Continue</button></form>'
+        ),
+    ),
+    "expired": (
+        "链接已失效 · Link expired",
+        (
+            "<h1>链接已失效 · Link expired</h1>"
+            "<p>登录链接只能用一次，并且只在 {minutes} 分钟内有效。请在管理员聊天里再发一次 /dashboard。</p>"
+            '<p class="en">A sign-in link works once, within {minutes} minutes. '
+            "Send /dashboard again from the admin chat.</p>"
+        ),
+    ),
+    "missing": (
+        "看板 · Dashboard",
+        (
+            "<h1>看板页面缺失 · Page missing</h1>"
+            "<p>部署里没有 web/dashboard.html。请确认 Dockerfile 复制了 web 目录，然后重新部署。</p>"
+            '<p class="en">web/dashboard.html is not in the deployment. Make sure '
+            "the Dockerfile copies the web directory, then redeploy.</p>"
+        ),
+    ),
+}
+
+
+def _dash_simple(kind: str, nonce: str, token: str = "") -> str:
+    title, body = _DASH_TEXT[kind]
+    script = ""
+    if kind == "login":
+        body = body.replace("{token}", html.escape(token, quote=True))
+        script = f'<script nonce="{nonce}">document.forms[0].submit();</script>'
+    body = body.replace("{minutes}", f"{DASHBOARD_LINK_TTL_S / 60:g}")
+    return _DASH_PAGE.format(title=title, nonce=nonce, body=body, script=script)
+
+
+def _dash_page_template() -> str | None:
+    if _dash["page"] is None:
+        try:
+            with open(DASHBOARD_PAGE_PATH, encoding="utf-8") as f:
+                _dash["page"] = f.read()
+        except OSError as e:
+            logger.error("Dashboard page missing (%s): %s", DASHBOARD_PAGE_PATH, e)
+            _dash["page"] = ""
+    return _dash["page"] or None
+
+
+def _dash_https(request: web.Request) -> bool:
+    proto = request.headers.get("X-Forwarded-Proto", "").split(",")[0].strip().lower()
+    return proto == "https" or request.secure
+
+
+def _dash_client(request: web.Request) -> str:
+    forwarded = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+    return forwarded or request.remote or "?"
+
+
+def _dash_html(text: str, status: int = 200) -> web.Response:
+    return web.Response(text=text, status=status, content_type="text/html", charset="utf-8")
+
+
+@web.middleware
+async def _dash_guard(request: web.Request, handler):
+    """Security headers on every answer: the page may run only its own
+    script and style (by nonce), talk only to this server, and never be
+    framed, cached or indexed."""
+    nonce = secrets.token_urlsafe(16)
+    request["nonce"] = nonce
+
+    def _secure(headers) -> None:
+        headers["Content-Security-Policy"] = (
+            f"default-src 'none'; script-src 'nonce-{nonce}'; "
+            f"style-src 'nonce-{nonce}'; img-src 'self' data:; "
+            "connect-src 'self'; base-uri 'none'; form-action 'self'; "
+            "frame-ancestors 'none'"
+        )
+        headers["X-Content-Type-Options"] = "nosniff"
+        headers["X-Frame-Options"] = "DENY"
+        headers["Referrer-Policy"] = "no-referrer"
+        headers["Cache-Control"] = "no-store"
+        headers["Cross-Origin-Opener-Policy"] = "same-origin"
+        headers["Cross-Origin-Resource-Policy"] = "same-origin"
+        headers["X-Robots-Tag"] = "noindex, nofollow"
+        if _dash_https(request):
+            headers["Strict-Transport-Security"] = "max-age=31536000"
+
+    try:
+        resp = await handler(request)
+    except web.HTTPException as exc:
+        _secure(exc.headers)
+        raise
+    _secure(resp.headers)
+    return resp
+
+
+def _dash_signed_in(request: web.Request) -> bool:
+    return _dash_session_ok(request.cookies.get(DASHBOARD_COOKIE), time.time())
+
+
+async def _dash_index(request: web.Request) -> web.Response:
+    if not _dash_signed_in(request):
+        return _dash_html(_dash_simple("locked", request["nonce"]))
+    page = _dash_page_template()
+    if page is None:
+        return _dash_html(_dash_simple("missing", request["nonce"]), status=500)
+    return _dash_html(page.replace("__NONCE__", request["nonce"]))
+
+
+async def _dash_login_page(request: web.Request) -> web.Response:
+    # The link only shows a form that sends the token back by POST: a link
+    # preview or a scanner that fetches the address does not use it up.
+    token = request.query.get("t", "")
+    if not token:
+        raise web.HTTPSeeOther("/")
+    if len(token) > 128:
+        return _dash_html(_dash_simple("expired", request["nonce"]), status=403)
+    return _dash_html(_dash_simple("login", request["nonce"], token=token))
+
+
+async def _dash_login(request: web.Request) -> web.Response:
+    form = await request.post()
+    now = time.time()
+    if not _dash_take_link(str(form.get("t") or ""), now):
+        logger.info("Dashboard: refused a sign-in link that was used or expired")
+        return _dash_html(_dash_simple("expired", request["nonce"]), status=403)
+    resp = web.Response(status=303, headers={"Location": "/"})
+    resp.set_cookie(
+        DASHBOARD_COOKIE,
+        _dash_new_session(now),
+        max_age=int(DASHBOARD_SESSION_S),
+        path="/",
+        secure=_dash_https(request),
+        httponly=True,
+        samesite="Lax",
+    )
+    logger.info("Dashboard: signed in from %s", _dash_client(request))
+    return resp
+
+
+async def _dash_logout(request: web.Request) -> web.Response:
+    resp = web.Response(status=303, headers={"Location": "/"})
+    resp.del_cookie(DASHBOARD_COOKIE, path="/")
+    return resp
+
+
+async def _dash_api_state(request: web.Request) -> web.Response:
+    now = time.time()
+    if not _dash_session_ok(request.cookies.get(DASHBOARD_COOKIE), now):
+        return web.json_response({"error": "signed_out"}, status=401)
+    try:
+        range_s = float(request.query.get("range", "7200"))
+    except ValueError:
+        range_s = 7200.0
+    if not math.isfinite(range_s):
+        range_s = 7200.0
+    range_s = min(max(range_s, 300.0), DASH_HISTORY_S)
+    resp = web.json_response(dashboard_state(range_s, now), dumps=_dash_dumps)
+    resp.enable_compression()
+    return resp
+
+
+async def _dash_health(request: web.Request) -> web.Response:
+    return web.Response(text="ok")
+
+
+def dashboard_app() -> web.Application:
+    app = web.Application(middlewares=[_dash_guard], client_max_size=16 * 1024)
+    app.router.add_get("/", _dash_index)
+    app.router.add_get("/login", _dash_login_page)
+    app.router.add_post("/login", _dash_login)
+    app.router.add_post("/logout", _dash_logout)
+    app.router.add_get("/api/state", _dash_api_state)
+    app.router.add_get("/healthz", _dash_health)
+    return app
+
+
+async def dashboard_start() -> None:
+    """Start the dashboard's web server when it is on (DASHBOARD_PORT). If it
+    cannot start, the bot carries on without it (/dashboard says why)."""
+    if DASHBOARD_PORT is None:
+        return
+    runner = None
+    try:
+        await asyncio.to_thread(_dashboard_load_secret)
+        _dash_page_template()
+        runner = web.AppRunner(dashboard_app(), access_log=None, shutdown_timeout=3.0)
+        await runner.setup()
+        await web.TCPSite(runner, DASHBOARD_HOST, DASHBOARD_PORT).start()
+    except Exception as e:
+        _dash["error"] = f"{type(e).__name__}: {e}"
+        logger.error("Dashboard could not start on port %s: %s", DASHBOARD_PORT, _dash["error"])
+        if runner is not None:
+            try:
+                await runner.cleanup()
+            except Exception as cleanup_error:
+                logger.debug("Dashboard: cleanup after the failed start: %r", cleanup_error)
+        return
+    _dash["runner"] = runner
+    dashboard_sample()
+    _spawn_background(dashboard_sample_loop(), "dashboard_sampler")
+    logger.info(
+        "Dashboard on port %d: %s",
+        DASHBOARD_PORT,
+        DASHBOARD_URL
+        or "its public address is unknown (set DASHBOARD_URL, or generate a Railway domain)",
+    )
+
+
+async def dashboard_stop() -> None:
+    runner, _dash["runner"] = _dash["runner"], None
+    if runner is not None:
+        try:
+            await runner.cleanup()
+        except Exception as e:
+            logger.warning("Dashboard: stopping the web server failed: %r", e)
+
+
+async def cmd_dashboard(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Admin only: a one-time sign-in link to the web dashboard.
+    "/dashboard logout" signs every browser out."""
+    chat_id = update.effective_chat.id
+    if not is_admin(chat_id):
+        await update.message.reply_text(t(chat_id, "admin_only"))
+        return
+    arg = ctx.args[0].lower() if ctx.args else ""
+    if arg in ("logout", "signout", "revoke", "退出"):
+        await asyncio.to_thread(dashboard_revoke)
+        await update.message.reply_text(t(chat_id, "dash_revoked"), parse_mode="HTML")
+        return
+    if _dash["runner"] is None:
+        if _dash["error"]:
+            text = t(
+                chat_id,
+                "dash_failed",
+                port=DASHBOARD_PORT,
+                error=html.escape(_dash["error"][:300]),
+            )
+        else:
+            text = t(chat_id, "dash_off")
+        await update.message.reply_text(text, parse_mode="HTML", disable_web_page_preview=True)
+        return
+    if not DASHBOARD_URL:
+        await update.message.reply_text(
+            t(chat_id, "dash_no_url", port=DASHBOARD_PORT),
+            parse_mode="HTML",
+            disable_web_page_preview=True,
+        )
+        return
+    url = f"{DASHBOARD_URL}/login?t={dashboard_new_link()}"
+    text = t(
+        chat_id,
+        "dash_link",
+        minutes=f"{DASHBOARD_LINK_TTL_S / 60:g}",
+        days=f"{DASHBOARD_SESSION_S / 86400:g}",
+    )
+    markup = InlineKeyboardMarkup([[InlineKeyboardButton(t(chat_id, "dash_open"), url=url)]])
+    try:
+        await update.message.reply_text(
+            text, parse_mode="HTML", reply_markup=markup, disable_web_page_preview=True
+        )
+    except BadRequest:
+        # Telegram takes no button for some addresses (http://localhost, a
+        # bare IP): the link goes in the text then.
+        safe = html.escape(url, quote=True)
+        await update.message.reply_text(
+            f'{text}\n\n<a href="{safe}">{safe}</a>',
+            parse_mode="HTML",
+            disable_web_page_preview=True,
+        )
+    logger.info("Dashboard: sign-in link sent to the admin chat")
+
+
 # ==================== Main ====================
 
 # Strong references to the background loops. asyncio only keeps weak
@@ -12653,6 +13648,13 @@ def _telegram_request() -> HTTPXRequest:
     )
 
 
+async def _timed_get_me(bot) -> None:
+    """One keep-warm ping; its round trip goes to telegram_latency."""
+    started = time.monotonic()
+    await bot.get_me()
+    telegram_latency.append((time.time(), (time.monotonic() - started) * 1000.0))
+
+
 async def telegram_keepwarm_loop(app: Application) -> None:
     """Keep a few connections to Telegram open and ready, so an alert never
     starts with a TLS handshake (see TELEGRAM_KEEPWARM_S). Concurrent pings
@@ -12661,7 +13663,7 @@ async def telegram_keepwarm_loop(app: Application) -> None:
     while True:
         await asyncio.sleep(TELEGRAM_KEEPWARM_S)
         results = await asyncio.gather(
-            *(app.bot.get_me() for _ in range(TELEGRAM_WARM_CONNECTIONS)),
+            *(_timed_get_me(app.bot) for _ in range(TELEGRAM_WARM_CONNECTIONS)),
             return_exceptions=True,
         )
         failed = [r for r in results if isinstance(r, Exception)]
@@ -12791,6 +13793,7 @@ async def on_shutdown(app: Application):
     no background task survives, then close the shared aiohttp session and
     the SQLite connection."""
     global _http_session
+    await dashboard_stop()
     await _cancel_tasks(list(_background_tasks))
     await _cancel_tasks(list(_market_inflight.values()))
     if _http_session is not None and not _http_session.closed:
@@ -12809,6 +13812,7 @@ async def on_startup(app: Application):
         or os.environ.get("RAILWAY_VOLUME_PATH", "").strip()
     )
     on_volume = bool(volume_mount) and str(db_path).startswith(str(Path(volume_mount).resolve()))
+    _dash_db.update(on_volume=on_volume, volume=bool(volume_mount))
     logger.info(
         "DB path check | path=%s exists=%s parent_writable=%s railway_volume=%s on_volume=%s",
         db_path,
@@ -12847,8 +13851,8 @@ async def on_startup(app: Application):
     # Admin-only command menu: Telegram lets us register a separate command
     # list scoped to a single chat (BotCommandScopeChat). The chat-scoped list
     # fully overrides the default for that chat, so we re-include the regular
-    # commands and append the three /wl_* admin entries. Other users still
-    # see only the default menu.
+    # commands and append the admin entries. Other users still see only the
+    # default menu.
     if ADMIN_CHAT_ID is not None:
         try:
             await app.bot.set_my_commands(
@@ -12857,6 +13861,7 @@ async def on_startup(app: Application):
                     BotCommand("wl_list", "👑 白名单：列表 / List"),
                     BotCommand("wl_add", "👑 白名单：开通 / Add chat_id"),
                     BotCommand("wl_rm", "👑 白名单：移除 / Remove chat_id"),
+                    BotCommand("dashboard", "👑 管理看板 / Dashboard"),
                 ],
                 scope=BotCommandScopeChat(chat_id=ADMIN_CHAT_ID),
             )
@@ -12872,6 +13877,7 @@ async def on_startup(app: Application):
     _spawn_background(digest_loop(app), "digest_loop")
     if TELEGRAM_KEEPWARM_S > 0:
         _spawn_background(telegram_keepwarm_loop(app), "telegram_keepwarm")
+    await dashboard_start()
 
 
 def main():
@@ -12908,6 +13914,7 @@ def main():
     app.add_handler(CommandHandler("raw", cmd_raw))
     app.add_handler(CommandHandler("apistatus", cmd_apistatus))
     app.add_handler(CommandHandler("speedtest", cmd_speedtest))
+    app.add_handler(CommandHandler("dashboard", cmd_dashboard))
     app.add_handler(CommandHandler("chatid", cmd_chatid))
     app.add_handler(CommandHandler("wl_list", cmd_wl_list))
     app.add_handler(CommandHandler("wl_add", cmd_wl_add))
